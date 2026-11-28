@@ -40,8 +40,9 @@ import System
 /// Mac. See ``IdleHostSweep``.
 ///
 /// When the connection to a paired host breaks while the request waits, the command prints
-/// `reconnecting`, connects again for up to 10 minutes, and sends the same request. A coordinator
-/// stores its queue and gives the request back its place. Another host queues the request again.
+/// `reconnecting`, connects again until 10 minutes after the first break, and sends the same
+/// request. A coordinator stores its queue and gives the request back its place. Another host
+/// queues the request again, or attaches the command to the lease that the request already got.
 ///
 /// When the connection to a paired host breaks, the command connects again and attaches to the
 /// lease. The host keeps the lease for 60 seconds of its awake time after it notices the break.
@@ -70,7 +71,7 @@ struct LeaseCommand: AsyncParsableCommand {
     static let reconnectTimeout = Duration.seconds(60)
 
     /// How long a client tries to reach a paired host again after the connection of its waiting
-    /// request broke.
+    /// request first broke.
     ///
     /// A coordinator keeps the request's place for 60 seconds of its awake time after it notices
     /// the break or starts again. The client pauses at most 15 seconds between attempts. If the
@@ -235,6 +236,8 @@ struct LeaseCommand: AsyncParsableCommand {
 
         var id: LeaseID?
         var isPlaced = false
+        // A host that accepts each connection and closes it again must not extend the wait.
+        var queueDeadline: Date?
         var expiry: Date?
         var isReady = false
         var interruption: Int32?
@@ -288,6 +291,12 @@ struct LeaseCommand: AsyncParsableCommand {
                     Report.line("starting")
                 }
             case let .reply(.ready(lease)):
+                if id == nil {
+                    // A request sent again after the lease became ready hears no starting reply.
+                    id = lease.id
+                    Report.line("lease_id=\(lease.id)")
+                    Report.line("bundle=\(selection.shown(lease.bundle ?? ""))")
+                }
                 Report.line("address=\(selection.shown(lease.address ?? ""))")
                 Report.line("expires_at=\(lease.expiresAt.map(LeaseOutput.timestamp) ?? "")")
                 Report.line("ready")
@@ -306,16 +315,12 @@ struct LeaseCommand: AsyncParsableCommand {
                 failure = .leaseEnded(id: ended.rawValue, reason: selection.shown(reason))
                 break loop
             case let .reply(.failure(message)):
-                if id == nil, !isPlaced, var active = fallback {
+                if id == nil, !isPlaced, let active = fallback {
                     // A host that refuses the request may lack the source, so the next one may have it.
                     Report.warning("The host \(selection.host ?? "") refused the lease: \(selection.shown(message))")
                     reader.cancel()
                     channel.close()
-                    channel = try await active.connectNext(selecting: &selection, in: directory)
-                    fallback = active
-                    coordinator = try Self.key(of: selection, in: directory)
-                    try pool { () throws(PoolError) in try channel.send(PoolRequest.lease(terms)) }
-                    reader = Self.read(channel, into: sink)
+                    reattaching = Self.fallBack(from: selection, to: active, in: directory, into: sink)
                     continue
                 }
                 failure = .pool(.daemonRefused(message: selection.shown(message)))
@@ -325,8 +330,8 @@ struct LeaseCommand: AsyncParsableCommand {
                  .reply(.unblocked), .reply(.grant), .releaseTimedOut:
                 break
             case let .disconnected(ended):
-                guard ended === channel else {
-                    // The connection to a host that the command left ended after the switch.
+                guard ended === channel, reattaching == nil else {
+                    // The command left this connection for another host or is connecting again.
                     continue
                 }
                 guard let id else {
@@ -335,7 +340,8 @@ struct LeaseCommand: AsyncParsableCommand {
                         break loop
                     }
                     channel.close()
-                    let deadline = Date().addingTimeInterval(Self.queueReconnectTimeout / .seconds(1))
+                    let deadline = queueDeadline ?? Date().addingTimeInterval(Self.queueReconnectTimeout / .seconds(1))
+                    queueDeadline = deadline
                     reattaching = Self.reattach(
                         sending: .lease(terms),
                         through: selection,
@@ -357,6 +363,14 @@ struct LeaseCommand: AsyncParsableCommand {
             case let .reattached(reattached):
                 reattaching = nil
                 channel = reattached
+                reader = Self.read(channel, into: sink)
+            case let .fellBack(step):
+                reattaching = nil
+                channel = step.channel
+                selection = step.selection
+                fallback = step.fallback
+                coordinator = try Self.key(of: selection, in: directory)
+                try pool { () throws(PoolError) in try channel.send(PoolRequest.lease(terms)) }
                 reader = Self.read(channel, into: sink)
             case let .reattachFailed(error):
                 failure = error
@@ -500,6 +514,40 @@ struct LeaseCommand: AsyncParsableCommand {
             }
             if !Task.isCancelled {
                 sink.yield(.disconnected(channel))
+            }
+        }
+    }
+
+    /// Connects to the next host of a fallback after a host refused the request.
+    ///
+    /// The attempts run in a task, so signals reach the event stream meanwhile.
+    ///
+    /// - Parameters:
+    ///   - selection: The host that refused the request.
+    ///   - fallback: The hosts that the command has not tried yet.
+    ///   - directory: This Mac's data directory.
+    ///   - sink: The event stream that receives the connection to the next host, or the error
+    ///     from the host in `--pool` when no host is left.
+    /// - Returns: The connecting task, which closes a connection that completes after the task is
+    ///   cancelled.
+    private static func fallBack(
+        from selection: HostSelection,
+        to fallback: LeaseFallback,
+        in directory: PoolDirectory,
+        into sink: AsyncStream<LeaseEvent>.Continuation,
+    ) -> Task<Void, Never> {
+        Task {
+            var selection = selection
+            var fallback = fallback
+            do throws(CommandError) {
+                let channel = try await fallback.connectNext(selecting: &selection, in: directory)
+                guard !Task.isCancelled else {
+                    channel.close()
+                    return
+                }
+                sink.yield(.fellBack(FallbackStep(channel: channel, selection: selection, fallback: fallback)))
+            } catch {
+                sink.yield(.reattachFailed(error))
             }
         }
     }
@@ -667,7 +715,9 @@ private enum LeaseEvent: Sendable {
     case disconnected(MessageChannel)
     /// The command reconnected to the daemon and asked to attach to the lease.
     case reattached(MessageChannel)
-    /// No daemon answered within the reconnect timeout.
+    /// The command connected to the next host of a fallback.
+    case fellBack(FallbackStep)
+    /// No daemon answered within the reconnect timeout, or no host of a fallback answered.
     case reattachFailed(CommandError)
     /// A termination signal arrived.
     case signal(Int32)
@@ -677,6 +727,18 @@ private enum LeaseEvent: Sendable {
     case releaseTimedOut
     /// The sweep found placed hosts that hold nothing of this Mac.
     case idleHosts([TrustedHost])
+}
+
+/// The next host of a fallback that the command connected to.
+private struct FallbackStep: Sendable {
+    /// The connection to the host, which has not received the request yet.
+    let channel: MessageChannel
+
+    /// The selection of the host.
+    let selection: HostSelection
+
+    /// The hosts that the command has not tried yet.
+    let fallback: LeaseFallback
 }
 
 /// A release that the command sent on the connection that holds the lease.
