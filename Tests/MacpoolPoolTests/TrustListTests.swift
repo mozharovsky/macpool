@@ -86,29 +86,46 @@ struct TrustListTests {
         }
     }
 
-    /// Records the host that a coordinator placed a lease on, and changes only the address and port
-    /// of a host that the list already names.
+    /// Records the host that a coordinator placed a lease on with the coordinator, and changes
+    /// only the address and port of a host that the list already names.
     @Test func recordsAPlacedHost() throws {
         let root = try ShortDirectory()
         let directory = PoolDirectory(root: root.url.appending(path: "pool", directoryHint: .isDirectory))
         let key = randomKey()
+        let coordinator = randomKey()
         let placed = PlacedHost(name: "mini", key: key, address: "192.0.2.10", port: 7373)
-        let host = try TrustedHost.introduce(placed, in: directory)
+        let host = try TrustedHost.introduce(placed, by: coordinator, in: directory)
         #expect(host.name == "mini")
+        #expect(host.introducedBy == coordinator)
         #expect(try TrustedHost.paired(in: directory).map(\.key) == [key])
-        #expect(try TrustedHost.named(key.shortKey, in: directory).address == "192.0.2.10")
+        #expect(try TrustedHost.named(key.shortKey, in: directory).introducedBy == coordinator)
 
         var moved = placed
         moved.name = "renamed"
         moved.address = "192.0.2.11"
-        try TrustedHost.introduce(moved, in: directory)
+        try TrustedHost.introduce(moved, by: randomKey(), in: directory)
         let record = try #require(try TrustedHost.paired(in: directory).first)
         #expect(record.name == "mini")
         #expect(record.address == "192.0.2.11")
+        #expect(record.introducedBy == coordinator)
         #expect(try TrustedHost.paired(in: directory).count == 1)
 
         moved.address = "example host"
-        #expect(throws: PoolError.self) { try TrustedHost.introduce(moved, in: directory) }
+        #expect(throws: PoolError.self) { try TrustedHost.introduce(moved, by: coordinator, in: directory) }
+    }
+
+    /// Keeps a host that this Mac paired with as paired when a coordinator places a lease on it.
+    @Test func keepsAPairedHostWhenACoordinatorPlacesALease() throws {
+        let root = try ShortDirectory()
+        let directory = PoolDirectory(root: root.url.appending(path: "pool", directoryHint: .isDirectory))
+        let key = randomKey()
+        var hosts = TrustList<TrustedHost>()
+        hosts.insert(TrustedHost(key: key, name: "lab", address: "192.0.2.10", port: 7373, pairedAt: Date()))
+        try hosts.save(to: directory)
+        let placed = PlacedHost(name: "mini", key: key, address: "192.0.2.10", port: 7373)
+        #expect(try TrustedHost.introduce(placed, by: randomKey(), in: directory).introducedBy == nil)
+        let text = try String(contentsOf: TrustList<TrustedHost>.file(in: directory), encoding: .utf8)
+        #expect(!text.contains("introduced_by"))
     }
 
     /// Removes one host and leaves the list alone for a key that it does not hold.

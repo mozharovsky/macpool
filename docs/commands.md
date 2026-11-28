@@ -205,6 +205,9 @@ Each row shows when this Mac paired, the host's address and port from the pairin
 short key, and its name. The host chose its name and its address. The table escapes and isolates
 both like a client's name in `host list`.
 
+The list also holds the hosts that a coordinator placed a lease on. In `--json` their records have
+`introduced_by` with the coordinator's key.
+
 ## pool add
 
 `macpool pool add CODE` pairs this Mac with the host that printed the code with `host invite`.

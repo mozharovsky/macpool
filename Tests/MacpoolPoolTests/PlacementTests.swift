@@ -294,7 +294,7 @@ struct PlacementTests {
         #expect(placed.key == hostKey)
         #expect(placed.name == "mini")
 
-        let record = try TrustedHost.introduce(placed, in: clientDirectory)
+        let record = try TrustedHost.introduce(placed, by: paired.key, in: clientDirectory)
         let channel = try await PoolClient.connect(to: record, directory: clientDirectory)
         try channel.send(PoolRequest.lease(LeaseTerms(source: "base", timeToLive: 60)))
         #expect(try await next(channel).lease?.phase == .starting)

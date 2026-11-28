@@ -236,8 +236,18 @@ record of this Mac to forget.
 When no host has a free slot, the request waits in the coordinator's queue and `lease` prints
 `queued position=N`. `list --pool` on the coordinator shows the waiting requests after its own. If
 a host declines a request or doesn't answer within 5 seconds, it gets the request again only after
-its next report. If the coordinator is down, lease from a host directly with `--pool HOST`. That
-works only for a host that this Mac paired with itself.
+its next report.
+
+If `lease` can't reach the coordinator, it tries the hosts that this Mac paired with itself, in the
+order of `pool list`. It skips the hosts that a coordinator placed a lease on, because they serve
+only leases that their coordinator placed. When a host refuses the request, for example because it
+doesn't offer the source, `lease` tries the next one.
+
+```text
+Warning: The host hub cannot be reached: the connection on 192.0.2.10:7373 failed: ...
+fallback host=5cqb-u2vs-6fla-ylrd
+lease_id=0a1b2c3d
+```
 
 ## Restarts
 

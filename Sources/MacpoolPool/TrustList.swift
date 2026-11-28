@@ -133,6 +133,12 @@ public struct TrustedHost: TrustRecord {
     /// When this Mac paired with the host.
     public var pairedAt: Date
 
+    /// The fingerprint of the coordinator that placed a lease on the host, or `nil` for a host
+    /// that this Mac paired with.
+    ///
+    /// The field only marks a record, so it needs no new format version of the list.
+    public var introducedBy: KeyFingerprint?
+
     /// The JSON keys of a record.
     private enum CodingKeys: String, CodingKey {
         /// The key's fingerprint.
@@ -145,6 +151,8 @@ public struct TrustedHost: TrustRecord {
         case port
         /// The time of the pairing.
         case pairedAt = "paired_at"
+        /// The coordinator that placed a lease on the host.
+        case introducedBy = "introduced_by"
     }
 }
 
@@ -424,18 +432,24 @@ public extension TrustedHost {
     /// Records a host that a coordinator placed a lease on, unless the list already names its key.
     ///
     /// The coordinator vouches for the host's key, so this Mac connects to the host as to a host it
-    /// paired with. If the list names the key with another address or port, the call replaces
-    /// them and keeps the record's name. Commands then reach the host by its short key.
+    /// paired with. A new record keeps the coordinator in ``introducedBy``. If the list names the
+    /// key with another address or port, the call replaces them and keeps the record's name and
+    /// origin. Commands then reach the host by its short key.
     ///
     /// - Parameters:
     ///   - placed: The host from ``PoolReply/placed(_:)``.
+    ///   - coordinator: The fingerprint of the coordinator that placed the lease.
     ///   - directory: The data directory.
     /// - Returns: The host's record in the list.
     /// - Throws: ``PoolError/invalidRequest(reason:)`` when the host's name or address is not
     ///   valid, the errors of ``paired(in:)``, or ``PoolError/fileSystem(operation:path:reason:)``
     ///   when the list cannot be saved.
     @discardableResult
-    static func introduce(_ placed: PlacedHost, in directory: PoolDirectory) throws(PoolError) -> TrustedHost {
+    static func introduce(
+        _ placed: PlacedHost,
+        by coordinator: KeyFingerprint,
+        in directory: PoolDirectory,
+    ) throws(PoolError) -> TrustedHost {
         guard PairedMac.isValidName(placed.name), PairingCode.isValidAddress(placed.address), placed.port > 0 else {
             throw .invalidRequest(reason: "the coordinator sent a host without a valid name, address, and port")
         }
@@ -456,6 +470,7 @@ public extension TrustedHost {
             address: placed.address,
             port: placed.port,
             pairedAt: Date(),
+            introducedBy: coordinator,
         )
         hosts.insert(host)
         try hosts.save(to: directory)

@@ -296,7 +296,7 @@ When a paired Mac asks the coordinator for a source that a host reports, the coo
 request in a queue of its own. It sends a grant to the host with the most available slots, and it
 serves the request itself when it offers the source and has at least as many. After the host
 accepts, the Mac gets ``PoolReply/placed(_:)``. The Mac then records the host with
-``TrustedHost/introduce(_:in:)`` and sends the same request to the host.
+``TrustedHost/introduce(_:by:in:)`` and sends the same request to the host.
 
 ### Supervisors
 

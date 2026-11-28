@@ -31,6 +31,11 @@ import System
 /// the list of paired hosts, and sends the request to the host. Give the short key to `--pool` in
 /// later commands for the lease.
 ///
+/// If the command cannot reach the host in `--pool`, it tries the hosts that this Mac paired with
+/// directly. It prints `fallback host=` with the short key of the host that answers, and moves on
+/// when a host refuses the request. Give that short key to `--pool` in later commands for the
+/// lease. See ``LeaseFallback``.
+///
 /// When the connection to a paired host breaks, the command connects again and attaches to the
 /// lease. The host keeps the lease for 60 seconds of its awake time after it notices the break.
 /// The command tries until the lease expires, because the host may sleep for longer. See
@@ -181,7 +186,16 @@ struct LeaseCommand: AsyncParsableCommand {
             // A paired host checks the source by name, and validate() requires a path.
             try pool { () throws(PoolError) in try terms.validate() }
         }
-        var channel = try await selection.connect(in: directory)
+        var fallback: LeaseFallback?
+        var channel: MessageChannel
+        do throws(CommandError) {
+            channel = try await selection.connect(in: directory)
+        } catch {
+            var started = try LeaseFallback(after: error, leaving: selection, in: directory)
+            Report.warning("The host \(selection.host ?? "") cannot be reached: \(error)")
+            channel = try await started.connectNext(selecting: &selection, in: directory)
+            fallback = started
+        }
         try pool { () throws(PoolError) in try channel.send(PoolRequest.lease(terms)) }
         let (events, sink) = AsyncStream.makeStream(of: LeaseEvent.self)
         var reader = Self.read(channel, into: sink)
@@ -227,7 +241,12 @@ struct LeaseCommand: AsyncParsableCommand {
                     break loop
                 }
                 isPlaced = true
-                let host = try pool { () throws(PoolError) in try TrustedHost.introduce(placed, in: directory) }
+                let coordinator = try pool { () throws(PoolError) in
+                    try TrustedHost.named(selection.host ?? "", in: directory)
+                }
+                let host = try pool { () throws(PoolError) in
+                    try TrustedHost.introduce(placed, by: coordinator.key, in: directory)
+                }
                 Report.line("placed host=\(host.key.shortKey)")
                 reader.cancel()
                 channel.close()
@@ -262,13 +281,28 @@ struct LeaseCommand: AsyncParsableCommand {
                 failure = .leaseEnded(id: ended.rawValue, reason: selection.shown(reason))
                 break loop
             case let .reply(.failure(message)):
+                if id == nil, !isPlaced, var active = fallback {
+                    // A host that refuses the request may lack the source, so the next one may have it.
+                    Report.warning("The host \(selection.host ?? "") refused the lease: \(selection.shown(message))")
+                    reader.cancel()
+                    channel.close()
+                    channel = try await active.connectNext(selecting: &selection, in: directory)
+                    fallback = active
+                    try pool { () throws(PoolError) in try channel.send(PoolRequest.lease(terms)) }
+                    reader = Self.read(channel, into: sink)
+                    continue
+                }
                 failure = .pool(.daemonRefused(message: selection.shown(message)))
                 break loop
             case .reply(.released), .reply(.renewed), .reply(.status), .reply(.invitation), .reply(.paired),
                  .reply(.alreadyPaired), .reply(.wrongCode), .reply(.revoked), .reply(.forgotten), .reply(.access),
                  .reply(.unblocked), .reply(.grant), .releaseTimedOut:
                 break
-            case .disconnected:
+            case let .disconnected(ended):
+                guard ended === channel else {
+                    // The connection to a host that the command left ended after the switch.
+                    continue
+                }
                 guard let id else {
                     failure = .pool(.connectionClosed)
                     break loop
@@ -407,7 +441,7 @@ struct LeaseCommand: AsyncParsableCommand {
                 sink.yield(.reply(reply))
             }
             if !Task.isCancelled {
-                sink.yield(.disconnected)
+                sink.yield(.disconnected(channel))
             }
         }
     }
@@ -568,7 +602,9 @@ private enum LeaseEvent: Sendable {
     /// The daemon replied.
     case reply(PoolReply)
     /// The daemon connection ended.
-    case disconnected
+    ///
+    /// - Parameter channel: The connection that ended. The command may have replaced it already.
+    case disconnected(MessageChannel)
     /// The command reconnected to the daemon and asked to attach to the lease.
     case reattached(MessageChannel)
     /// No daemon answered within the reconnect timeout.
