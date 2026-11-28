@@ -37,8 +37,9 @@ import System
 /// lease. See ``LeaseFallback``.
 ///
 /// When the connection to a paired host breaks while the request waits, the command prints
-/// `reconnecting`, connects again for up to 10 minutes, and sends the same request. A coordinator
-/// stores its queue and gives the request back its place. Another host queues the request again.
+/// `reconnecting`, connects again until 10 minutes after the first break, and sends the same
+/// request. A coordinator stores its queue and gives the request back its place. Another host
+/// queues the request again, or attaches the command to the lease that the request already got.
 ///
 /// When the connection to a paired host breaks, the command connects again and attaches to the
 /// lease. The host keeps the lease for 60 seconds of its awake time after it notices the break.
@@ -67,7 +68,7 @@ struct LeaseCommand: AsyncParsableCommand {
     static let reconnectTimeout = Duration.seconds(60)
 
     /// How long a client tries to reach a paired host again after the connection of its waiting
-    /// request broke.
+    /// request first broke.
     ///
     /// A coordinator keeps the request's place for 60 seconds of its awake time after it notices
     /// the break or starts again. The client pauses at most 15 seconds between attempts. If the
@@ -227,6 +228,8 @@ struct LeaseCommand: AsyncParsableCommand {
 
         var id: LeaseID?
         var isPlaced = false
+        // A host that accepts each connection and closes it again must not extend the wait.
+        var queueDeadline: Date?
         var expiry: Date?
         var isReady = false
         var interruption: Int32?
@@ -280,6 +283,12 @@ struct LeaseCommand: AsyncParsableCommand {
                     Report.line("starting")
                 }
             case let .reply(.ready(lease)):
+                if id == nil {
+                    // A request sent again after the lease became ready hears no starting reply.
+                    id = lease.id
+                    Report.line("lease_id=\(lease.id)")
+                    Report.line("bundle=\(selection.shown(lease.bundle ?? ""))")
+                }
                 Report.line("address=\(selection.shown(lease.address ?? ""))")
                 Report.line("expires_at=\(lease.expiresAt.map(LeaseOutput.timestamp) ?? "")")
                 Report.line("ready")
@@ -323,7 +332,8 @@ struct LeaseCommand: AsyncParsableCommand {
                         break loop
                     }
                     channel.close()
-                    let deadline = Date().addingTimeInterval(Self.queueReconnectTimeout / .seconds(1))
+                    let deadline = queueDeadline ?? Date().addingTimeInterval(Self.queueReconnectTimeout / .seconds(1))
+                    queueDeadline = deadline
                     reattaching = Self.reattach(
                         sending: .lease(terms),
                         through: selection,
