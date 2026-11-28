@@ -28,6 +28,16 @@ struct LeaseCommandTests {
         #expect(clock.pauses.allSatisfy { $0 <= ReattachSchedule.longestPause })
     }
 
+    /// Keeps the reconnect deadline of a waiting request from the first break and starts no
+    /// reconnect after it passes.
+    @Test func keepsTheQueueDeadlineOfTheFirstBreak() {
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let deadline = LeaseCommand.queueDeadline(after: nil, now: start)
+        #expect(deadline == start.addingTimeInterval(600))
+        #expect(LeaseCommand.queueDeadline(after: deadline, now: start.addingTimeInterval(599)) == deadline)
+        #expect(LeaseCommand.queueDeadline(after: deadline, now: start.addingTimeInterval(600)) == nil)
+    }
+
     /// Tries for a minute when the daemon runs on this Mac or the paired host reported no expiry,
     /// so a host that sleeps longer ends the attempts.
     @Test func reattachesForAMinuteWithoutTheExpiryOfAPairedHost() async throws {
