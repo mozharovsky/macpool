@@ -186,6 +186,28 @@ struct LeaseLedgerTests {
         #expect(ledger.queue.map(\.client) == [4, 3].map(Self.client))
     }
 
+    /// Attaches the owner's next connection to the lease of a request that got its slot, so the
+    /// request starts no second lease.
+    @Test func attachesTheOwnersNextConnectionToAGrantedRequest() throws {
+        var ledger = Self.ledger(slots: 2)
+        let owner = try Self.paired("a")
+        var terms = Self.terms()
+        terms.requestID = UUID()
+        _ = ledger.request(terms, from: Self.client(1), owner: owner, now: Self.at(1))
+        let id = try #require(ledger.leases.keys.first)
+
+        let actions = ledger.takeOver(terms.requestID, of: owner, by: Self.client(2), now: Self.at(2))
+        let started = actions?.compactMap { action -> LeaseID? in
+            guard case let .notify(client, .starting(lease)) = action, client == Self.client(2) else {
+                return nil
+            }
+            return lease.id
+        }
+        #expect(started == [id])
+        #expect(ledger.leases.count == 1)
+        #expect(ledger.clients[id] == Self.client(2))
+    }
+
     /// Queues a paired client's request by arrival among requests of the default priority, so the
     /// local user gets ahead of it only with a higher priority.
     @Test func localUserPassesPairedClientWithHigherPriority() throws {
