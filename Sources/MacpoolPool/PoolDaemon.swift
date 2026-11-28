@@ -261,6 +261,28 @@ public actor PoolDaemon {
         }
     }
 
+    /// A grant of the coordinator that waits for its client's lease request.
+    private struct Introduction {
+        /// The coordinator's grant.
+        let grant: HostGrant
+
+        /// The fingerprint of the coordinator's key.
+        let coordinator: KeyFingerprint
+
+        /// When the daemon drops the grant, on ``Configuration/awakeTime``.
+        let expiresAt: SuspendingClock.Instant
+    }
+
+    /// The record of a Mac that the daemon serves.
+    private struct PeerRecord {
+        /// The Mac's record, or one that the daemon made for a Mac that its coordinator introduced.
+        let record: TrustedClient
+
+        /// Whether the list of paired clients has no record of the Mac, and the daemon admits it
+        /// only because its coordinator introduced it.
+        let isIntroduced: Bool
+    }
+
     /// The outcome of one attempt to listen for paired Macs.
     private enum PeerListenerAttempt {
         /// The listener is ready.
@@ -341,8 +363,8 @@ public actor PoolDaemon {
     ///
     /// The daemon refuses these keys like blocked records until it restarts. It removes a key
     /// when a later revocation saves the block, or when that save fails and the list read again
-    /// holds the block. It also removes the key when a person deletes the Mac's record and the Mac
-    /// pairs again with a new code.
+    /// holds the block. It also removes the key when the local user unblocks the Mac, and when a
+    /// person deletes the Mac's record and the Mac pairs again with a new code.
     private(set) var unsavedBlocks: Set<KeyFingerprint> = []
 
     /// The connected clients.
@@ -386,6 +408,46 @@ public actor PoolDaemon {
     /// Clients receive only the changes of their own leases, so the log follows the ledger
     /// instead and also covers detached leases.
     private var loggedPhases: [LeaseID: LeasePhase] = [:]
+
+    /// The hosts that report to this daemon as their coordinator.
+    private var hostRegistry = HostRegistry()
+
+    /// The connection on which this daemon reports to its coordinator, while it has one.
+    private var coordinatorChannel: MessageChannel?
+
+    /// The reason of the last failure to reach the coordinator or of its last refusal, or `nil`
+    /// after a success.
+    ///
+    /// The daemon logs a failure at the notice level only when its reason differs from this one.
+    private var coordinatorFailure: String?
+
+    /// The interval at which the daemon reports to its coordinator.
+    static let reportInterval = Duration.seconds(10)
+
+    /// The lease requests of paired Macs that wait for a host that reports to this daemon.
+    private var placements = PlacementQueue()
+
+    /// Whether ``placeWaiting()`` runs.
+    ///
+    /// A lease that it starts on this Mac changes the ledger, and the change must not place the
+    /// same requests again.
+    private var isPlacing = false
+
+    /// The longest wait for a host's answer to a grant.
+    static let grantTimeout = Duration.seconds(5)
+
+    /// The age after which a host's last report no longer makes it a choice for a lease.
+    static let reportFreshness = Duration.seconds(30)
+
+    /// The grants of the coordinator that no lease request has used yet, in arrival order.
+    private var introductions: [Introduction] = []
+
+    /// The keys of the Macs that the coordinator introduced, for the handshakes of the listener.
+    private let introducedKeys = IntroducedKeys()
+
+    /// How long the daemon keeps a grant of its coordinator for the client to arrive, on
+    /// ``Configuration/awakeTime``.
+    static let introductionLifetime = Duration.seconds(60)
 
     /// The wait between checks of a lock and between connection attempts.
     private static let pollInterval = Duration.milliseconds(100)
@@ -500,6 +562,16 @@ public actor PoolDaemon {
                     try? await Task.sleep(for: peers.retryInterval)
                 }
             })
+            if let coordinator = peers.coordinator {
+                loops.append(Task { [weak self] in
+                    while !Task.isCancelled {
+                        guard await self?.linkCoordinator(named: coordinator) != nil else {
+                            return
+                        }
+                        try? await Task.sleep(for: peers.retryInterval)
+                    }
+                })
+            }
         }
     }
 
@@ -524,6 +596,8 @@ public actor PoolDaemon {
         for link in links.values {
             link.channel.close()
         }
+        coordinatorChannel?.close()
+        coordinatorChannel = nil
         endStreams { _ in true }
         clients = [:]
         links = [:]
@@ -544,8 +618,18 @@ public actor PoolDaemon {
             reply(.failure("the invitation expired"), to: expired.inviter)
         }
         let awake = configuration.awakeTime()
+        introductions.removeAll { $0.expiresAt <= awake }
+        refreshIntroducedKeys()
         closeSilentPeers(at: awake)
+        let expired = placements.expireGrants(at: awake)
+        for request in expired {
+            configuration.logger.notice("A host did not answer a lease that this coordinator placed", metadata: [
+                "owner": "\(request.key)",
+                "source": "\(request.terms.source)",
+            ])
+        }
         perform(ledger.tick(now: now, awake: awake))
+        announceWaiting(expired)
         let stopGrace = configuration.stopGrace / .seconds(1)
         for (id, record) in ledger.leases.sorted(by: { $0.key < $1.key }) {
             let idle = links[id] == nil && !connecting.contains(id)
@@ -579,6 +663,21 @@ public actor PoolDaemon {
         var summary = ledger.summary(for: .local)
         summary.images = configuration.directory.images()
         summary.listener = listenerSummary()
+        summary.hosts = hostRegistry.summaries(at: configuration.awakeTime())
+        summary.queue += placementSummaries(for: .local)
+        return summary
+    }
+
+    /// Returns the pool's state for a paired client.
+    ///
+    /// - Parameter owner: The paired client.
+    /// - Returns: The client's own leases and queued requests, the slots, and the hosts that
+    ///   report to this daemon. The summary names no path on this Mac and nothing about the
+    ///   listener.
+    private func pairedSummary(for owner: LeaseOwner) -> PoolSummary {
+        var summary = ledger.summary(for: owner)
+        summary.hosts = hostRegistry.summaries(at: configuration.awakeTime())
+        summary.queue += placementSummaries(for: owner)
         return summary
     }
 
@@ -624,6 +723,7 @@ public actor PoolDaemon {
             _ = try TrustList<TrustedClient>.load(from: configuration.directory)
             let clients = ClientListReader(directory: configuration.directory, logger: configuration.logger)
             let invitation = invitation
+            let introduced = introducedKeys
             let now = configuration.now
             started = try await PeerListener(
                 identity: identity,
@@ -637,8 +737,9 @@ public actor PoolDaemon {
                     if let record = list[key] {
                         return !record.isBlocked
                     }
-                    // A Mac that the host does not know gets in only to pair.
-                    return invitation.isOpen(at: now())
+                    // A Mac that the host does not know gets in only to pair or with a grant of the
+                    // coordinator. acceptPeer(_:) checks the grant again.
+                    return introduced.contains(key) || invitation.isOpen(at: now())
                 },
                 handshakeLimit: PeerListener.handshakeLimit,
                 sourceHandshakeLimit: PeerListener.sourceHandshakeLimit,
@@ -710,6 +811,8 @@ public actor PoolDaemon {
             } else {
                 acceptPairedMac(peer)
             }
+        } else if isIntroduced(peer.fingerprint) {
+            acceptPairedMac(peer)
         } else if invitation.isOpen(at: configuration.now()) {
             acceptPairingMac(peer)
         } else {
@@ -846,7 +949,7 @@ public actor PoolDaemon {
                 reply(.wrongCode, to: inviter)
             }
             return .failure("the pairing code is wrong")
-        case let .accepted(ended, priorityCeiling):
+        case let .accepted(ended, priorityCeiling, mayHost):
             invitationEnded(ended)
             let host = PairedMac(name: hostName, key: hostKey)
             let client = TrustedClient(
@@ -855,6 +958,7 @@ public actor PoolDaemon {
                 pairedAt: now,
                 isBlocked: false,
                 priorityCeiling: priorityCeiling,
+                mayHost: mayHost,
             )
             return record(client, invitedBy: ended.inviter, host: host)
         }
@@ -862,15 +966,10 @@ public actor PoolDaemon {
 
     /// Records a client whose secret was right and returns the reply to it.
     ///
-    /// If the save of the list fails, the daemon reads the list again. When the list holds the new
-    /// record as a save stores it, the pairing succeeds as after a save that succeeded. When the
-    /// list holds no such record, the client and the inviting connection receive failures, and only
-    /// the inviting connection learns the reason. When the list cannot be read again, the client
-    /// also receives a failure. The inviting connection then learns that the list may name the
-    /// client.
-    ///
-    /// A success after a failed save may not survive a loss of power, because the file system may
-    /// not have stored the rename yet. The client then pairs again with a new code.
+    /// If the client is already paired and the code carries the host right, the daemon adds the
+    /// right to the client's record. If a save of the list fails, ``save(_:holding:invitedBy:)``
+    /// reads the list again. When the list does not hold the record, the client and the inviting
+    /// connection receive failures, and only the inviting connection learns the reason.
     ///
     /// - Parameters:
     ///   - client: The new record, with the key that the client proved and the invitation's
@@ -888,47 +987,22 @@ public actor PoolDaemon {
                     reply(.failure("a blocked Mac used the code and ended the invitation"), to: inviter)
                     return .failure("the host blocked this Mac")
                 }
+                if client.mayHost, !known.mayHost {
+                    var widened = known
+                    widened.mayHost = true
+                    clients.insert(widened)
+                    if let refusal = try save(clients, holding: widened, invitedBy: inviter) {
+                        return refusal
+                    }
+                    configuration.logger.info("Allowed a paired Mac to report as a host", metadata: ["key": "\(key)"])
+                }
                 configuration.logger.info("A paired Mac used a pairing code", metadata: ["key": "\(key)"])
                 reply(.alreadyPaired(PairedMac(name: known.name, key: key)), to: inviter)
                 return .paired(host)
             }
             clients.insert(client)
-            if let saveError = save(clients) {
-                configuration.logger.error("The host cannot save the list of paired Macs for a pairing", metadata: [
-                    "key": "\(key)",
-                    "reason": "\(saveError)",
-                ])
-                // A save can fail after the rename that puts the new list in place, for example
-                // when the directory cannot be flushed. The host then trusts the Mac, and a
-                // refusal would hide that from both sides. No other request of this daemon runs
-                // between the save and this read. Only a person who edits the file can change it
-                // here. The daemon cannot tell who wrote a record, and the record must therefore
-                // equal the new one in every field.
-                let saved: TrustList<TrustedClient>
-                do throws(PoolError) {
-                    saved = try TrustList<TrustedClient>.load(from: configuration.directory)
-                } catch {
-                    configuration.logger.error(
-                        "The host cannot read the list of paired Macs after a failed save",
-                        metadata: [
-                            "key": "\(key)",
-                            "reason": "\(error)",
-                        ],
-                    )
-                    // A new code fails for a Mac with an unsaved block until a restart clears the block.
-                    let advice = unsavedBlocks.contains(key)
-                        ? "The host refuses the Mac until the daemon restarts, because it could not save an earlier "
-                        + "revocation. Check the list once it can be read, and pair the Mac again with a new code "
-                        + "after the restart"
-                        : "Check the list once it can be read, or pair the Mac again with a new code"
-                    let reason = "the host cannot tell whether it recorded the pairing: \(saveError). Reading its "
-                        + "list of paired Macs again failed: \(error). The list may name the Mac. \(advice)"
-                    reply(.failure(reason), to: inviter)
-                    return .failure("the host cannot record the pairing")
-                }
-                guard saved.holds(client) else {
-                    throw saveError
-                }
+            if let refusal = try save(clients, holding: client, invitedBy: inviter) {
+                return refusal
             }
             // A new code from the host's user ends a block that the daemon kept only in memory.
             unsavedBlocks.remove(key)
@@ -949,6 +1023,69 @@ public actor PoolDaemon {
         return .paired(host)
     }
 
+    /// Saves the list of paired clients with a new or changed record of a client that pairs.
+    ///
+    /// If the save fails, the daemon reads the list again. When the list holds the record as a
+    /// save stores it, the call returns `nil` as after a save that succeeded. When the list cannot
+    /// be read again, the inviting connection learns that the list may hold the record.
+    ///
+    /// A success after a failed save may not survive a loss of power, because the file system may
+    /// not have stored the rename yet. The client then pairs again with a new code.
+    ///
+    /// - Parameters:
+    ///   - clients: The list with the record.
+    ///   - record: The record that the save must store.
+    ///   - inviter: The connection that opened the invitation.
+    /// - Returns: `nil` when the list holds the record, or the failure for the client when the list
+    ///   cannot be read again.
+    /// - Throws: The save's error when the list that the daemon reads again does not hold the
+    ///   record.
+    private func save(
+        _ clients: TrustList<TrustedClient>,
+        holding record: TrustedClient,
+        invitedBy inviter: ClientID,
+    ) throws(PoolError) -> PoolReply? {
+        guard let saveError = save(clients) else {
+            return nil
+        }
+        configuration.logger.error("The host cannot save the list of paired Macs for a pairing", metadata: [
+            "key": "\(record.key)",
+            "reason": "\(saveError)",
+        ])
+        // A save can fail after the rename that puts the new list in place, for example
+        // when the directory cannot be flushed. The host then trusts the Mac, and a
+        // refusal would hide that from both sides. No other request of this daemon runs
+        // between the save and this read. Only a person who edits the file can change it
+        // here. The daemon cannot tell who wrote a record, and the record must therefore
+        // equal the new one in every field.
+        let saved: TrustList<TrustedClient>
+        do throws(PoolError) {
+            saved = try TrustList<TrustedClient>.load(from: configuration.directory)
+        } catch {
+            configuration.logger.error(
+                "The host cannot read the list of paired Macs after a failed save",
+                metadata: [
+                    "key": "\(record.key)",
+                    "reason": "\(error)",
+                ],
+            )
+            // A new code fails for a Mac with an unsaved block until a restart clears the block.
+            let advice = unsavedBlocks.contains(record.key)
+                ? "The host refuses the Mac until the daemon restarts, because it could not save an earlier "
+                + "revocation. Check the list once it can be read, and pair the Mac again with a new code "
+                + "after the restart"
+                : "Check the list once it can be read, or pair the Mac again with a new code"
+            let reason = "the host cannot tell whether it recorded the pairing: \(saveError). Reading its "
+                + "list of paired Macs again failed: \(error). The list may name the Mac. \(advice)"
+            reply(.failure(reason), to: inviter)
+            return .failure("the host cannot record the pairing")
+        }
+        guard saved.holds(record) else {
+            throw saveError
+        }
+        return nil
+    }
+
     /// Logs the count of wrong secrets that an invitation received, if any.
     ///
     /// - Parameter ended: The invitation.
@@ -966,6 +1103,7 @@ public actor PoolDaemon {
     /// - Parameters:
     ///   - address: The host's address for the code, or `nil` for the listener's address.
     ///   - priorityCeiling: The highest priority that the client who pairs may ask for.
+    ///   - mayHost: Whether the Mac that pairs may report to this daemon as a host.
     ///   - client: The inviting connection.
     ///   - owner: Who the client acts for.
     /// - Returns: The reply with the code.
@@ -975,6 +1113,7 @@ public actor PoolDaemon {
     private func invite(
         address: String?,
         priorityCeiling: Int,
+        mayHost: Bool,
         from client: ClientID,
         owner: LeaseOwner,
     ) throws(PoolError) -> PoolReply {
@@ -1006,7 +1145,12 @@ public actor PoolDaemon {
                 reason: "the host's name for clients contains a path on this Mac. Choose another name",
             )
         }
-        let opened = invitation.open(for: client, priorityCeiling: priorityCeiling, at: configuration.now())
+        let opened = invitation.open(
+            for: client,
+            priorityCeiling: priorityCeiling,
+            mayHost: mayHost,
+            at: configuration.now(),
+        )
         if let replaced = opened.replaced {
             invitationEnded(replaced)
             if replaced.inviter != client {
@@ -1016,6 +1160,7 @@ public actor PoolDaemon {
         configuration.logger.info("Opened an invitation", metadata: [
             "address": "\(address)",
             "priority_ceiling": "\(priorityCeiling)",
+            "may_host": "\(mayHost)",
         ])
         let code = PairingCode(address: address, port: listener.port, hostKey: listener.hostKey, secret: opened.secret)
         return .invitation(code, expiresAt: opened.expiresAt)
@@ -1028,17 +1173,293 @@ public actor PoolDaemon {
 
     /// Describes the listener for paired Macs for the local user.
     ///
-    /// - Returns: The address, the port, and the reason of the last failure, or `nil` when the
-    ///   configuration sets no listener.
+    /// - Returns: The address, the port, the reason of the last failure, and the allowed ranges, or
+    ///   `nil` when the configuration sets no listener.
     private func listenerSummary() -> ListenerSummary? {
         guard let peers = configuration.peers else {
             return nil
         }
+        let ranges = peers.allowedSources.map(\.description)
         guard let peerListener else {
             let problem = peerListenerFailure ?? "the daemon has not started to listen yet"
-            return ListenerSummary(address: peers.address, port: peers.port, problem: problem)
+            return ListenerSummary(address: peers.address, port: peers.port, problem: problem, allowedSources: ranges)
         }
-        return ListenerSummary(address: peers.address, port: peerListener.port, problem: nil)
+        return ListenerSummary(address: peers.address, port: peerListener.port, problem: nil, allowedSources: ranges)
+    }
+
+    // MARK: Coordinator
+
+    /// Connects to the coordinator, reports to it every ``reportInterval``, and returns when the
+    /// connection ends.
+    ///
+    /// The daemon connects only while it listens for paired Macs, because the coordinator's
+    /// clients could not reach this host otherwise. It reads the coordinator's record from the
+    /// list of paired hosts on each attempt. A new pairing with the coordinator therefore takes
+    /// effect at the next attempt.
+    ///
+    /// - Parameter name: The coordinator's name or short key in the list of paired hosts.
+    private func linkCoordinator(named name: String) async {
+        guard !isShutDown, peerListener != nil else {
+            return
+        }
+        let coordinator: TrustedHost
+        let channel: MessageChannel
+        do throws(PoolError) {
+            coordinator = try TrustedHost.named(name, in: configuration.directory)
+            channel = try await PoolClient.connect(to: coordinator, directory: configuration.directory)
+        } catch {
+            coordinatorFailed("The daemon cannot reach its coordinator", reason: error.description)
+            return
+        }
+        guard !isShutDown else {
+            channel.close()
+            return
+        }
+        coordinatorChannel = channel
+        coordinatorFailure = nil
+        configuration.logger.info("Connected to the coordinator", metadata: ["address": "\(channel.peer)"])
+        let reporter = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.sendReport()
+                try? await Task.sleep(for: Self.reportInterval)
+            }
+        }
+        defer { reporter.cancel() }
+        var reason = "the coordinator closed the connection"
+        while true {
+            do {
+                guard let reply = try await channel.receive(PoolReply.self) else {
+                    break
+                }
+                coordinatorReplied(reply, from: coordinator.key, on: channel)
+            } catch {
+                reason = error.description
+                break
+            }
+        }
+        channel.close()
+        if coordinatorChannel === channel {
+            coordinatorChannel = nil
+        }
+        if !isShutDown {
+            coordinatorFailed("The daemon lost its connection to the coordinator", reason: reason)
+        }
+    }
+
+    /// Sends this host's report on the connection to the coordinator, if the daemon has one.
+    private func sendReport() {
+        guard let channel = coordinatorChannel, let report = hostReport() else {
+            return
+        }
+        try? channel.send(PoolRequest.report(report))
+    }
+
+    /// Describes this host for its coordinator.
+    ///
+    /// - Returns: The report, or `nil` while the daemon does not listen for paired Macs. Clients
+    ///   could not reach this host then.
+    func hostReport() -> HostReport? {
+        guard let peers = configuration.peers, let peerListener else {
+            return nil
+        }
+        let slots = configuration.policy.slots
+        let leases = ledger.leases.count
+        let queued = ledger.queue.count
+        return HostReport(
+            address: peers.address,
+            port: peerListener.port,
+            slots: slots,
+            leases: leases,
+            queued: queued,
+            available: localAvailable,
+            sources: configuration.offeredSources.keys.sorted(),
+        )
+    }
+
+    /// Handles a reply from the coordinator.
+    ///
+    /// The daemon answers a grant on the same connection and logs a failure.
+    ///
+    /// - Parameters:
+    ///   - reply: The reply.
+    ///   - coordinator: The fingerprint of the coordinator's key.
+    ///   - channel: The connection to the coordinator.
+    private func coordinatorReplied(_ reply: PoolReply, from coordinator: KeyFingerprint, on channel: MessageChannel) {
+        switch reply {
+        case let .grant(grant):
+            try? channel.send(introduce(grant, by: coordinator))
+        case let .failure(message):
+            coordinatorFailed("The coordinator refused a report", reason: message)
+        default:
+            break
+        }
+    }
+
+    /// Keeps a grant of the coordinator if this host can serve it.
+    ///
+    /// The host refuses a grant when it does not offer the source, blocks the client, cannot read
+    /// its list of paired clients, or has no available slot. A kept grant counts against
+    /// ``HostReport/available`` until the client requests its lease or
+    /// ``introductionLifetime`` passes.
+    ///
+    /// - Parameters:
+    ///   - grant: The grant.
+    ///   - coordinator: The fingerprint of the coordinator's key.
+    /// - Returns: The answer to the coordinator.
+    func introduce(_ grant: HostGrant, by coordinator: KeyFingerprint) -> PoolRequest {
+        if let reason = refusal(of: grant) {
+            configuration.logger.info("Refused a lease that the coordinator placed", metadata: [
+                "key": "\(grant.client)",
+                "reason": "\(reason)",
+            ])
+            return .declined(ticket: grant.ticket, reason: reason)
+        }
+        let awake = configuration.awakeTime()
+        introductions.append(Introduction(
+            grant: grant,
+            coordinator: coordinator,
+            expiresAt: awake.advanced(by: Self.introductionLifetime),
+        ))
+        refreshIntroducedKeys()
+        configuration.logger.info("The coordinator placed a lease on this host", metadata: [
+            "key": "\(grant.client)",
+            "source": "\(grant.source)",
+        ])
+        return .granted(ticket: grant.ticket)
+    }
+
+    /// Returns why the host refuses a grant of the coordinator, if it does.
+    ///
+    /// - Parameter grant: The grant.
+    /// - Returns: The reason for the coordinator, or `nil` when the host keeps the grant.
+    private func refusal(of grant: HostGrant) -> String? {
+        guard PairedMac.isValidName(grant.name) else {
+            return "the grant names no valid client"
+        }
+        guard configuration.offeredSources[grant.source] != nil else {
+            return "this host does not offer the source"
+        }
+        guard let clients = try? TrustList<TrustedClient>.load(from: configuration.directory) else {
+            return "this host cannot read its list of paired Macs"
+        }
+        if unsavedBlocks.contains(grant.client) || clients[grant.client]?.isBlocked == true {
+            return "this host blocked the Mac"
+        }
+        guard let report = hostReport(), report.available > 0 else {
+            return "this host has no available slot"
+        }
+        return nil
+    }
+
+    /// Reports whether the coordinator introduced a Mac that the list of paired clients does not
+    /// name.
+    ///
+    /// The coordinator introduced the Mac while a grant for it waits. The Mac also stays
+    /// introduced while it owns a lease or a queued request that a grant started. In each case
+    /// the list of paired hosts must still name the coordinator of that grant.
+    ///
+    /// - Parameter key: The fingerprint of the Mac's key.
+    /// - Returns: Whether the daemon admits the Mac without a record.
+    private func isIntroduced(_ key: KeyFingerprint) -> Bool {
+        guard !unsavedBlocks.contains(key) else {
+            return false
+        }
+        let awake = configuration.awakeTime()
+        let owner = LeaseOwner.client(key)
+        let granted = introductions.filter { $0.grant.client == key && awake < $0.expiresAt }.map(\.coordinator)
+        let leased = ledger.leases.values.filter { $0.owner == owner && $0.phase != .stopping }
+            .compactMap(\.introducedBy)
+        let queued = ledger.queue.filter { $0.owner == owner }.compactMap(\.introducedBy)
+        let coordinators = Set(granted + leased + queued)
+        guard !coordinators.isEmpty, let hosts = try? TrustList<TrustedHost>.load(from: configuration.directory)
+        else {
+            return false
+        }
+        return coordinators.contains { hosts[$0] != nil }
+    }
+
+    /// Makes a record for a Mac that the coordinator introduced.
+    ///
+    /// - Parameter key: The fingerprint of the Mac's key.
+    /// - Returns: A record with the name and the highest priority of the Mac's waiting grants, or
+    ///   `nil` when the coordinator did not introduce the Mac.
+    private func introducedRecord(_ key: KeyFingerprint) -> TrustedClient? {
+        guard isIntroduced(key) else {
+            return nil
+        }
+        let grants = introductions.map(\.grant).filter { $0.client == key }
+        return TrustedClient(
+            key: key,
+            name: grants.last?.name ?? "introduced",
+            pairedAt: configuration.now(),
+            isBlocked: false,
+            priorityCeiling: grants.map(\.priority).max() ?? 0,
+        )
+    }
+
+    /// Removes the waiting grant that a lease request uses.
+    ///
+    /// - Parameters:
+    ///   - key: The fingerprint of the requesting Mac's key.
+    ///   - terms: The terms of the request, with the source's name.
+    /// - Returns: The fingerprint of the grant's coordinator, or `nil` when
+    ///   ``introductionIndex(for:terms:)`` finds no grant.
+    private func takeIntroduction(for key: KeyFingerprint, terms: LeaseTerms) -> KeyFingerprint? {
+        guard let index = introductionIndex(for: key, terms: terms) else {
+            return nil
+        }
+        let coordinator = introductions.remove(at: index).coordinator
+        refreshIntroducedKeys()
+        return coordinator
+    }
+
+    /// Finds the waiting grant that a lease request can use.
+    ///
+    /// - Parameters:
+    ///   - key: The fingerprint of the requesting Mac's key.
+    ///   - terms: The terms of the request, with the source's name.
+    /// - Returns: The grant's index in ``introductions``, or `nil` when no grant for the Mac names
+    ///   the source, allows the priority, and comes from a coordinator that the list of paired
+    ///   hosts still names. A list that cannot be read names no coordinator.
+    private func introductionIndex(for key: KeyFingerprint, terms: LeaseTerms) -> Int? {
+        // Most requests come from Macs without a grant, and those need no read of the list.
+        guard introductions.contains(where: { $0.grant.client == key }),
+              let hosts = try? TrustList<TrustedHost>.load(from: configuration.directory)
+        else {
+            return nil
+        }
+        let awake = configuration.awakeTime()
+        return introductions.firstIndex { introduction in
+            introduction.grant.client == key && introduction.grant.source == terms.source
+                && terms.priority <= introduction.grant.priority && awake < introduction.expiresAt
+                && hosts[introduction.coordinator] != nil
+        }
+    }
+
+    /// Gives the listener's handshakes the keys of the Macs that the coordinator introduced.
+    ///
+    /// The keys are the clients of waiting grants and the owners of leases and queued requests
+    /// that a grant started. ``isIntroduced(_:)`` checks each request again.
+    private func refreshIntroducedKeys() {
+        let awake = configuration.awakeTime()
+        var keys = Set(introductions.filter { awake < $0.expiresAt }.map(\.grant.client))
+        let leased = ledger.leases.values.filter { $0.introducedBy != nil && $0.phase != .stopping }.map(\.owner)
+        let queued = ledger.queue.filter { $0.introducedBy != nil }.map(\.owner)
+        for case let .client(key) in leased + queued {
+            keys.insert(key)
+        }
+        introducedKeys.replace(with: keys)
+    }
+
+    /// Logs a failure of the link to the coordinator.
+    ///
+    /// - Parameters:
+    ///   - message: What failed.
+    ///   - reason: Why. A reason that repeats the previous one goes to the debug level.
+    private func coordinatorFailed(_ message: Logger.Message, reason: String) {
+        let level: Logger.Level = reason == coordinatorFailure ? .debug : .notice
+        coordinatorFailure = reason
+        configuration.logger.log(level: level, message, metadata: ["reason": "\(reason)"])
     }
 
     /// Reads a client's requests until it disconnects.
@@ -1084,7 +1505,39 @@ public actor PoolDaemon {
         guard !isShutDown, clients.removeValue(forKey: client) != nil else {
             return
         }
-        perform(ledger.clientDisconnected(client, owner: owner, awake: configuration.awakeTime()))
+        clientGone(client, owner: owner, awake: configuration.awakeTime())
+    }
+
+    /// Handles the end of a client's connection after the daemon stopped serving it.
+    ///
+    /// The client's queued requests leave the queue, its leases wait for another connection as
+    /// ``LeaseLedger/clientDisconnected(_:owner:awake:)`` describes, and a host that reported on
+    /// the connection leaves ``hostRegistry``.
+    ///
+    /// - Parameters:
+    ///   - client: The client whose connection ended.
+    ///   - owner: Who the client acted for.
+    ///   - awake: The current time on ``Configuration/awakeTime``.
+    private func clientGone(_ client: ClientID, owner: LeaseOwner, awake: SuspendingClock.Instant) {
+        placements.remove(client: client)
+        let withdrawn = forgetHost(on: client)
+        perform(ledger.clientDisconnected(client, owner: owner, awake: awake))
+        announceWaiting(withdrawn)
+    }
+
+    /// Removes the host that reports on a connection from ``hostRegistry``, if one does.
+    ///
+    /// - Parameter client: The connection that ended or became a stream.
+    /// - Returns: The requests that lost their grants to the host. They wait in ``placements``
+    ///   again.
+    private func forgetHost(on client: ClientID) -> [PlacementQueue.Request] {
+        guard let host = hostRegistry.remove(client: client) else {
+            return []
+        }
+        configuration.logger.notice("A host stopped reporting to this coordinator", metadata: [
+            "key": "\(host.key)",
+        ])
+        return placements.hostLeft(host.key)
     }
 
     /// Stops serving the paired Macs whose connections sent no request for
@@ -1112,7 +1565,7 @@ public actor PoolDaemon {
             // The serve(_:owner:on:) loop sees the missing client and ends without a second
             // disconnect.
             clients[client] = nil
-            perform(ledger.clientDisconnected(client, owner: connection.owner, awake: awake))
+            clientGone(client, owner: connection.owner, awake: awake)
             connection.channel.close()
         }
     }
@@ -1136,9 +1589,12 @@ public actor PoolDaemon {
             return false
         }
         var record: TrustedClient?
+        var isIntroduced = false
         if case let .client(key) = owner {
             do throws(PoolError) {
-                record = try pairedRecord(key)
+                let found = try peerRecord(key)
+                record = found?.record
+                isIntroduced = found?.isIntroduced ?? false
             } catch {
                 // A person's mistake in the file should not end the attached leases of every Mac.
                 // A heartbeat gets no reply, because a client that waits for a lease would take an
@@ -1157,7 +1613,21 @@ public actor PoolDaemon {
         do throws(PoolError) {
             switch request {
             case let .lease(terms):
+                // A paired Mac with a grant from this host's own coordinator was placed here already.
+                if let record, !isIntroduced, coordinatesSource(terms.source),
+                   introductionIndex(for: record.key, terms: terms) == nil {
+                    try enqueuePlacement(terms, from: client, record: record)
+                    break
+                }
                 let admitted = try admit(terms, from: record)
+                var coordinator: KeyFingerprint?
+                if case let .client(key) = owner {
+                    coordinator = takeIntroduction(for: key, terms: terms)
+                    guard coordinator != nil || !isIntroduced else {
+                        throw .invalidRequest(reason: "the coordinator placed no such lease on this host, so ask "
+                            + "the coordinator again")
+                    }
+                }
                 configuration.logger.info("Queued a lease request", metadata: [
                     "source": "\(admitted.terms.source)",
                     "owner": "\(owner)",
@@ -1167,6 +1637,7 @@ public actor PoolDaemon {
                     from: client,
                     owner: owner,
                     sourceName: admitted.sourceName,
+                    introducedBy: coordinator,
                     now: configuration.now(),
                 ))
             case let .attach(id):
@@ -1178,10 +1649,16 @@ public actor PoolDaemon {
                 try perform(ledger.renew(id, client: client, owner: owner, now: configuration.now()))
             case .status:
                 // A paired Mac gets no paths on this Mac's disk and nothing about the listener.
-                reply(.status(owner == .local ? summary() : ledger.summary(for: owner)), to: client)
-            case let .invite(address, priorityCeiling):
+                reply(.status(owner == .local ? summary() : pairedSummary(for: owner)), to: client)
+            case let .invite(address, priorityCeiling, mayHost):
                 try reply(
-                    invite(address: address, priorityCeiling: priorityCeiling, from: client, owner: owner),
+                    invite(
+                        address: address,
+                        priorityCeiling: priorityCeiling,
+                        mayHost: mayHost,
+                        from: client,
+                        owner: owner,
+                    ),
                     to: client,
                 )
             case let .pair(secret, name):
@@ -1194,8 +1671,13 @@ public actor PoolDaemon {
                     throw .invalidRequest(reason: "only the host's own user can revoke Macs")
                 }
                 try reply(revoke(key, endLeases: endLeases), to: client)
+            case let .unblock(key):
+                guard owner == .local else {
+                    throw .invalidRequest(reason: "only the host's own user can unblock Macs")
+                }
+                try reply(unblock(key), to: client)
             case let .forget(endLeases):
-                guard case let .client(key) = owner else {
+                guard case let .client(key) = owner, !isIntroduced else {
                     throw .invalidRequest(reason: "only a paired Mac can ask the host to forget it")
                 }
                 try forget(key, endLeases: endLeases, from: client)
@@ -1208,11 +1690,48 @@ public actor PoolDaemon {
                 try reply(.access(guestAccess(of: id, for: owner)), to: client)
             case .heartbeat:
                 break
+            case let .report(report):
+                try recordReport(report, from: client, record: record)
+            case let .granted(ticket):
+                try answerGrant(ticket, from: record, isAccepted: true, reason: nil)
+            case let .declined(ticket, reason):
+                try answerGrant(ticket, from: record, isAccepted: false, reason: reason)
             }
         } catch {
             reply(.failure(error.description), to: client)
         }
         return true
+    }
+
+    /// Records the report of a host for which this daemon is the coordinator.
+    ///
+    /// - Parameters:
+    ///   - report: The host's report.
+    ///   - client: The connection that carried it.
+    ///   - record: The sender's record in the list of paired clients, or `nil` for the local user.
+    /// - Throws: ``PoolError/invalidRequest(reason:)`` when the sender's record does not allow
+    ///   reports or ``HostReport/validate()`` refuses the report.
+    private func recordReport(_ report: HostReport, from client: ClientID, record: TrustedClient?) throws(PoolError) {
+        guard let record, record.mayHost else {
+            throw .invalidRequest(reason: "this Mac may not report as a host. Pair it with a code from macpool "
+                + "host invite --may-host")
+        }
+        try report.validate()
+        let isNew = hostRegistry.record(
+            report,
+            from: record.key,
+            name: record.name,
+            client: client,
+            at: configuration.awakeTime(),
+        )
+        if isNew {
+            configuration.logger.info("A host reports to this coordinator", metadata: [
+                "key": "\(record.key)",
+                "address": "\(report.address):\(report.port)",
+            ])
+        }
+        placements.hostReported(record.key)
+        placeWaiting()
     }
 
     /// Blocks a paired Mac, closes its connections, and ends its leases that need a client.
@@ -1309,6 +1828,47 @@ public actor PoolDaemon {
             connections: ended.connections,
             leases: ended.leases,
         )
+    }
+
+    /// Clears the block of a paired Mac, so the Mac may connect again.
+    ///
+    /// The daemon also drops a block of the key that it keeps in ``unsavedBlocks``. If the save of
+    /// the list fails, the daemon reads the list again, because a save can fail after the rename
+    /// that puts the new list in place. When the record there is not blocked, the call succeeds as
+    /// after a save that succeeded. Otherwise the daemon keeps the block in ``unsavedBlocks``.
+    ///
+    /// - Parameter text: The Mac's short key or full fingerprint.
+    /// - Returns: The reply to the local user.
+    /// - Throws: ``PoolError/invalidRequest(reason:)`` when no paired Mac has the key, when a short
+    ///   key names more than one Mac, or when the save fails and the list still blocks the Mac. The
+    ///   errors of ``TrustList/load(from:)`` propagate.
+    private func unblock(_ text: String) throws(PoolError) -> PoolReply {
+        let list = try TrustList<TrustedClient>.load(from: configuration.directory)
+        let record = try Self.onlyMatch(of: text, in: list.records.filter { $0.key.isNamed(by: text) })
+        if record.isBlocked {
+            var unblocked = list
+            unblocked.unblock(record.key)
+            if let saveError = save(unblocked) {
+                let saved = try? TrustList<TrustedClient>.load(from: configuration.directory)
+                guard saved?[record.key]?.isBlocked == false else {
+                    // The failed save may have put the unblocked list in place before the read
+                    // failed, so the block stays in memory.
+                    unsavedBlocks.insert(record.key)
+                    configuration.logger.error(
+                        "The host cannot save the list of paired Macs to unblock a Mac",
+                        metadata: ["key": "\(record.key)", "reason": "\(saveError)"],
+                    )
+                    throw .invalidRequest(reason: "the host cannot save its list of paired Macs, so the Mac stays "
+                        + "blocked: \(saveError)")
+                }
+            }
+        }
+        unsavedBlocks.remove(record.key)
+        configuration.logger.notice("Unblocked a paired Mac", metadata: [
+            "key": "\(record.key)",
+            "name": "\(record.name)",
+        ])
+        return .unblocked(PairedMac(name: record.name, key: record.key))
     }
 
     /// The reason of the leases that a revocation ends.
@@ -1505,7 +2065,7 @@ public actor PoolDaemon {
         guard let connection = clients.removeValue(forKey: client) else {
             return
         }
-        perform(ledger.clientDisconnected(client, owner: connection.owner, awake: configuration.awakeTime()))
+        clientGone(client, owner: connection.owner, awake: configuration.awakeTime())
         try? connection.channel.send(visible(last, to: connection.owner))
     }
 
@@ -1664,6 +2224,34 @@ public actor PoolDaemon {
         return AdmittedRequest(terms: admitted, sourceName: terms.source)
     }
 
+    /// Reads the record of a Mac that the daemon serves.
+    ///
+    /// - Parameter key: The fingerprint of the Mac's key.
+    /// - Returns: The record from the list of paired clients, a record that the daemon made for a
+    ///   Mac that its coordinator introduced, or `nil` when the daemon no longer admits the Mac.
+    /// - Throws: The errors of ``pairedRecord(_:)``.
+    private func peerRecord(_ key: KeyFingerprint) throws(PoolError) -> PeerRecord? {
+        if let record = try pairedRecord(key) {
+            return PeerRecord(record: record, isIntroduced: false)
+        }
+        guard !hasRecord(key), let record = introducedRecord(key) else {
+            return nil
+        }
+        return PeerRecord(record: record, isIntroduced: true)
+    }
+
+    /// Reports whether the list of paired clients names a key, blocked or not.
+    ///
+    /// - Parameter key: The fingerprint of a Mac's key.
+    /// - Returns: Whether the list has a record of the key. A list that cannot be read counts as
+    ///   one with the record, so the daemon admits no introduced Mac in its place.
+    private func hasRecord(_ key: KeyFingerprint) -> Bool {
+        guard let clients = try? TrustList<TrustedClient>.load(from: configuration.directory) else {
+            return true
+        }
+        return clients[key] != nil
+    }
+
     /// Reads the record of a paired client from the list of paired clients.
     ///
     /// - Parameter key: The fingerprint of the client's key.
@@ -1810,14 +2398,238 @@ public actor PoolDaemon {
         return parent.pathComponents == images.pathComponents
     }
 
+    // MARK: Placement
+
+    /// The number of leases that this daemon can start now.
+    ///
+    /// Each lease, queued request, and kept grant takes a slot.
+    private var localAvailable: Int {
+        max(0, configuration.policy.slots - ledger.leases.count - ledger.queue.count - introductions.count)
+    }
+
+    /// Reports whether a host that reports to this daemon offers a source.
+    ///
+    /// A request for such a source waits in ``placements``. Other requests go to this daemon's
+    /// own ledger.
+    ///
+    /// - Parameter source: The name of an offered source.
+    /// - Returns: Whether the last report of any host names the source.
+    private func coordinatesSource(_ source: String) -> Bool {
+        hostRegistry.entries.values.contains { $0.report.sources.contains(source) }
+    }
+
+    /// Puts a paired Mac's lease request in the queue of ``placements`` and places it when a host
+    /// can take it now.
+    ///
+    /// The coordinator checks what it can check without the source. The host checks the source
+    /// and its own limits when the Mac sends the request there. If no host can take the request
+    /// now, the Mac gets ``PoolReply/queued(position:)``.
+    ///
+    /// - Parameters:
+    ///   - terms: The requested terms with the source's offered name.
+    ///   - client: The connection that sent the request.
+    ///   - record: The Mac's record in the list of paired clients.
+    /// - Throws: ``PoolError/invalidRequest(reason:)`` when the request asks for a shared
+    ///   directory or a priority above the Mac's ceiling, or when the Mac already has
+    ///   ``PlacementQueue/maximumRequestsPerMac`` requests in the queue. The errors of
+    ///   ``LeaseTerms/validate()`` propagate.
+    private func enqueuePlacement(
+        _ terms: LeaseTerms,
+        from client: ClientID,
+        record: TrustedClient,
+    ) throws(PoolError) {
+        guard terms.sharedDirectory == nil else {
+            throw .invalidRequest(reason: "a paired client cannot share a host directory")
+        }
+        guard terms.priority <= record.priorityCeiling else {
+            throw .invalidRequest(reason: "this Mac may ask for a priority of at most \(record.priorityCeiling)")
+        }
+        guard placements.count(of: record.key) < PlacementQueue.maximumRequestsPerMac else {
+            throw .invalidRequest(reason: "this Mac already has \(PlacementQueue.maximumRequestsPerMac) requests in "
+                + "the coordinator's queue")
+        }
+        // The host resolves the source's name, and validate() takes only a path.
+        var checked = terms
+        checked.source = "/"
+        try checked.validate()
+        placements.enqueue(PlacementQueue.Request(
+            client: client,
+            key: record.key,
+            name: record.name,
+            terms: terms,
+            since: configuration.now(),
+        ))
+        configuration.logger.info("Queued a lease request for a host", metadata: [
+            "source": "\(terms.source)",
+            "owner": "\(record.key)",
+        ])
+        placeWaiting()
+        if let position = placements.waitingPosition(of: client) {
+            reply(.queued(position: position), to: client)
+        }
+    }
+
+    /// Chooses hosts for the waiting requests in ``placements`` and sends the grants.
+    ///
+    /// The candidates are the hosts whose last report is at most ``reportFreshness`` old and this
+    /// daemon itself. A request that this daemon takes goes through ``admit(_:from:)`` and the
+    /// ledger like a request that no host can serve.
+    private func placeWaiting() {
+        guard !isShutDown, !isPlacing, !placements.requests.isEmpty else {
+            return
+        }
+        isPlacing = true
+        defer { isPlacing = false }
+        let awake = configuration.awakeTime()
+        let local = PlacementQueue.Candidate(
+            key: nil,
+            available: localAvailable,
+            sources: Set(configuration.offeredSources.keys),
+        )
+        var candidates = [local]
+        candidates += hostRegistry.entries.values
+            .filter { $0.receivedAt.duration(to: awake) <= Self.reportFreshness }
+            .sorted { ($0.name, $0.key.rawValue) < ($1.name, $1.key.rawValue) }
+            .map {
+                PlacementQueue.Candidate(key: $0.key, available: $0.report.available, sources: Set($0.report.sources))
+            }
+        for placement in placements.place(on: candidates, until: awake + Self.grantTimeout) {
+            switch placement {
+            case let .local(request):
+                leaseLocally(request)
+            case let .remote(grant, host):
+                guard let entry = hostRegistry.entries[host] else {
+                    continue
+                }
+                hostRegistry.reserve(host)
+                reply(.grant(grant), to: entry.client)
+                configuration.logger.info("Offered a lease to a host", metadata: [
+                    "host": "\(host)",
+                    "owner": "\(grant.client)",
+                    "source": "\(grant.source)",
+                    "ticket": "\(grant.ticket)",
+                ])
+            }
+        }
+    }
+
+    /// Serves a placed request with this daemon's own ledger.
+    ///
+    /// - Parameter request: The request that left ``placements``.
+    private func leaseLocally(_ request: PlacementQueue.Request) {
+        guard clients[request.client] != nil else {
+            return
+        }
+        let owner = LeaseOwner.client(request.key)
+        do throws(PoolError) {
+            guard let record = try pairedRecord(request.key) else {
+                reply(.failure(Self.notAcceptedReason), to: request.client)
+                return
+            }
+            let admitted = try admit(request.terms, from: record)
+            configuration.logger.info("Queued a lease request", metadata: [
+                "source": "\(admitted.terms.source)",
+                "owner": "\(owner)",
+            ])
+            perform(ledger.request(
+                admitted.terms,
+                from: request.client,
+                owner: owner,
+                sourceName: admitted.sourceName,
+                now: configuration.now(),
+            ))
+        } catch {
+            reply(.failure(error.description), to: request.client)
+        }
+    }
+
+    /// Applies a host's answer to a grant that this daemon sent.
+    ///
+    /// When the host accepts, the Mac that requested the lease gets ``PoolReply/placed(_:)``.
+    /// When the host declines, the request waits for another host.
+    ///
+    /// - Parameters:
+    ///   - ticket: The grant's ticket.
+    ///   - record: The sender's record in the list of paired clients, or `nil` for the local user.
+    ///   - isAccepted: Whether the host accepted the grant.
+    ///   - reason: Why the host declined, or `nil` when it accepted.
+    /// - Throws: ``PoolError/invalidRequest(reason:)`` when the sender does not report to this
+    ///   daemon as a host.
+    private func answerGrant(
+        _ ticket: UInt64,
+        from record: TrustedClient?,
+        isAccepted: Bool,
+        reason: String?,
+    ) throws(PoolError) {
+        guard let record, record.mayHost, let entry = hostRegistry.entries[record.key] else {
+            throw .invalidRequest(reason: "this daemon placed no lease with that ticket")
+        }
+        switch placements.answer(ticket: ticket, from: record.key, isAccepted: isAccepted) {
+        case .unknown:
+            // The Mac left, or the grant expired before the answer arrived.
+            configuration.logger.debug("A host answered a grant that no request waits for", metadata: [
+                "host": "\(record.key)",
+                "ticket": "\(ticket)",
+            ])
+        case let .accepted(request):
+            configuration.logger.info("A host took a lease that this coordinator placed", metadata: [
+                "host": "\(record.key)",
+                "owner": "\(request.key)",
+                "source": "\(request.terms.source)",
+            ])
+            reply(.placed(PlacedHost(
+                name: entry.name,
+                key: entry.key,
+                address: entry.report.address,
+                port: entry.report.port,
+            )), to: request.client)
+        case let .declined(request):
+            configuration.logger.info("A host declined a lease that this coordinator placed", metadata: [
+                "host": "\(record.key)",
+                "owner": "\(request.key)",
+                "reason": "\(reason ?? "")",
+            ])
+            placeWaiting()
+            announceWaiting([request])
+        }
+    }
+
+    /// Tells each Mac whose request lost its grant and still waits its place in the queue.
+    ///
+    /// - Parameter requests: The requests that lost their grants.
+    private func announceWaiting(_ requests: [PlacementQueue.Request]) {
+        for request in requests {
+            if let position = placements.waitingPosition(of: request.client) {
+                reply(.queued(position: position), to: request.client)
+            }
+        }
+    }
+
+    /// Describes the waiting requests in ``placements`` that an owner may see.
+    ///
+    /// - Parameter owner: Who asks.
+    /// - Returns: The requests with positions after the requests in the ledger's queue.
+    private func placementSummaries(for owner: LeaseOwner) -> [QueuedSummary] {
+        placements.requests.enumerated()
+            .filter { owner.mayAct(on: .client($1.key)) }
+            .map { index, request in
+                QueuedSummary(
+                    position: ledger.queue.count + index + 1,
+                    source: request.terms.source,
+                    priority: request.terms.priority,
+                    since: request.since,
+                )
+            }
+    }
+
     // MARK: Streams
 
     /// Hands a client's connection to a new stream to the SSH server of a lease's guest.
     ///
     /// The channel gives up the connection before the call returns, so `serve(_:owner:on:)` reads
     /// no line that the client sent after the request. The stream holds no lease, so its end
-    /// leaves the lease as it is. The connection to the guest and the reply follow in a task of
-    /// their own.
+    /// leaves the lease as it is. A host that reported on the connection leaves ``hostRegistry``.
+    /// The connection to the guest and the reply follow in a task of their own.
     ///
     /// - Parameters:
     ///   - id: The lease.
@@ -1829,7 +2641,7 @@ public actor PoolDaemon {
     ///   when the channel began to close.
     private func openStream(to id: LeaseID, for client: ClientID, owner: LeaseOwner) throws(PoolError) {
         let target = try ledger.streamTarget(id, for: owner)
-        guard !ledger.isBusy(client) else {
+        guard !ledger.isBusy(client), !placements.requests.contains(where: { $0.client == client }) else {
             throw .invalidRequest(reason: "a connection that waits for or holds a lease cannot carry a stream. Open "
                 + "another connection")
         }
@@ -1842,6 +2654,10 @@ public actor PoolDaemon {
         }
         let stream = try channel.takeStream()
         clients[client] = nil
+        // serve(_:owner:on:) ends without clientGone(_:owner:awake:) once the entry is gone.
+        let withdrawn = forgetHost(on: client)
+        placeWaiting()
+        announceWaiting(withdrawn)
         let number = nextStream
         nextStream += 1
         streams[number] = OpenStream(lease: id, owner: owner, client: stream)
@@ -2004,6 +2820,7 @@ public actor PoolDaemon {
             configuration.logger.error("The pool state could not be saved", metadata: ["error": "\(error)"])
         }
         logChanges()
+        refreshIntroducedKeys()
         // The guest's SSH server goes away with the VM, so a stream outlives no change of phase.
         endStreams { ledger.leases[$0.lease]?.phase != .ready }
         for action in actions {
@@ -2020,6 +2837,7 @@ public actor PoolDaemon {
                 startRecovery(id)
             }
         }
+        placeWaiting()
     }
 
     /// Logs the leases whose phase changed since the last call and the leases that left the pool.
@@ -2775,12 +3593,17 @@ private extension PoolReply {
             [reason]
         case let .status(pool):
             pool.leases.flatMap(\.texts) + pool.queue.map(\.source) + pool.images.flatMap(\.texts)
+                + pool.hosts.map(\.name)
         case let .failure(message):
             [message]
         case let .invitation(code, _):
             [code.description]
-        case let .paired(mac), let .alreadyPaired(mac), let .revoked(mac, _, _):
+        case let .paired(mac), let .alreadyPaired(mac), let .revoked(mac, _, _), let .unblocked(mac):
             [mac.name]
+        case let .grant(grant):
+            [grant.name, grant.source]
+        case let .placed(host):
+            [host.name, host.address]
         }
     }
 }

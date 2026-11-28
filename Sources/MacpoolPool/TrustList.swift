@@ -39,7 +39,8 @@ public struct TrustedClient: TrustRecord {
     /// Whether the host refuses the client.
     ///
     /// A blocked client opens no new connection, and its open connections close at their next
-    /// request. The record stays. A person then sees which key the host refuses.
+    /// request. The record stays. A person then sees which key the host refuses, and
+    /// ``PoolRequest/unblock(key:)`` lets the client in again.
     public var isBlocked: Bool
 
     /// The highest priority that the client may ask for, 0 or more.
@@ -47,6 +48,12 @@ public struct TrustedClient: TrustRecord {
     /// The field only widens what a client may do. A build that does not know the field reads the
     /// record with a ceiling of 0. The field therefore needs no new format version of the list.
     public var priorityCeiling = 0
+
+    /// Whether the client may report its free slots and sources to this Mac as a host. This Mac
+    /// then places leases on the client as its coordinator.
+    ///
+    /// The field only widens what a client may do, like ``priorityCeiling``.
+    public var mayHost = false
 
     /// The JSON keys of a record.
     private enum CodingKeys: String, CodingKey {
@@ -60,12 +67,15 @@ public struct TrustedClient: TrustRecord {
         case isBlocked = "blocked"
         /// The highest priority that the client may ask for.
         case priorityCeiling = "priority_ceiling"
+        /// Whether the client may report as a host.
+        case mayHost = "may_host"
     }
 }
 
 /// The decoding of a client record. It also reads records from before priority ceilings.
 public extension TrustedClient {
-    /// Decodes a record. A record without a ceiling gets a ceiling of 0.
+    /// Decodes a record. A record without a ceiling gets a ceiling of 0, and a record without
+    /// `may_host` may not report as a host.
     ///
     /// - Parameter decoder: The decoder to read from.
     /// - Throws: `DecodingError` when a field is missing or malformed, or when the ceiling is
@@ -88,6 +98,7 @@ public extension TrustedClient {
             pairedAt: container.decode(Date.self, forKey: .pairedAt),
             isBlocked: container.decode(Bool.self, forKey: .isBlocked),
             priorityCeiling: priorityCeiling,
+            mayHost: container.decodeIfPresent(Bool.self, forKey: .mayHost) ?? false,
         )
     }
 }
@@ -339,6 +350,16 @@ extension TrustList where Record == TrustedClient {
             records[index].isBlocked = true
         }
     }
+
+    /// Clears the block of a client and keeps the other fields of its record.
+    ///
+    /// - Parameter key: The client's fingerprint. If the list has no record of it, the call does
+    ///   nothing.
+    mutating func unblock(_ key: KeyFingerprint) {
+        if let index = records.firstIndex(where: { $0.key == key }) {
+            records[index].isBlocked = false
+        }
+    }
 }
 
 /// The public reading of the host's list.
@@ -397,6 +418,47 @@ public extension TrustedHost {
             throw .invalidRequest(reason: "no paired host has the name or key \(text). macpool pool list shows "
                 + "the paired hosts")
         }
+        return host
+    }
+
+    /// Records a host that a coordinator placed a lease on, unless the list already names its key.
+    ///
+    /// The coordinator vouches for the host's key, so this Mac connects to the host as to a host it
+    /// paired with. If the list names the key with another address or port, the call replaces
+    /// them and keeps the record's name. Commands then reach the host by its short key.
+    ///
+    /// - Parameters:
+    ///   - placed: The host from ``PoolReply/placed(_:)``.
+    ///   - directory: The data directory.
+    /// - Returns: The host's record in the list.
+    /// - Throws: ``PoolError/invalidRequest(reason:)`` when the host's name or address is not
+    ///   valid, the errors of ``paired(in:)``, or ``PoolError/fileSystem(operation:path:reason:)``
+    ///   when the list cannot be saved.
+    @discardableResult
+    static func introduce(_ placed: PlacedHost, in directory: PoolDirectory) throws(PoolError) -> TrustedHost {
+        guard PairedMac.isValidName(placed.name), PairingCode.isValidAddress(placed.address), placed.port > 0 else {
+            throw .invalidRequest(reason: "the coordinator sent a host without a valid name, address, and port")
+        }
+        var hosts = try TrustList<Self>.load(from: directory)
+        if var known = hosts[placed.key] {
+            guard known.address != placed.address || known.port != placed.port else {
+                return known
+            }
+            known.address = placed.address
+            known.port = placed.port
+            hosts.insert(known)
+            try hosts.save(to: directory)
+            return known
+        }
+        let host = TrustedHost(
+            key: placed.key,
+            name: placed.name,
+            address: placed.address,
+            port: placed.port,
+            pairedAt: Date(),
+        )
+        hosts.insert(host)
+        try hosts.save(to: directory)
         return host
     }
 

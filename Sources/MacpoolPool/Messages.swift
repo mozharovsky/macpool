@@ -423,6 +423,9 @@ public struct PoolSummary: Codable, Sendable, Equatable {
     /// Only clients on this Mac receive it.
     public var listener: ListenerSummary?
 
+    /// The hosts that report to this daemon as their coordinator, ordered by name and key.
+    public var hosts: [HostSummary]
+
     /// Creates a summary.
     ///
     /// - Parameters:
@@ -431,24 +434,27 @@ public struct PoolSummary: Codable, Sendable, Equatable {
     ///   - queue: The requests that wait for a slot.
     ///   - images: The images in the data directory.
     ///   - listener: The state of the listener for paired Macs, or `nil`.
+    ///   - hosts: The hosts that report to this daemon.
     public init(
         slots: Int,
         leases: [LeaseSummary],
         queue: [QueuedSummary],
         images: [ImageSummary] = [],
         listener: ListenerSummary? = nil,
+        hosts: [HostSummary] = [],
     ) {
         self.slots = slots
         self.leases = leases
         self.queue = queue
         self.images = images
         self.listener = listener
+        self.hosts = hosts
     }
 
     /// Decodes a summary and treats a missing `images` key as no images.
     ///
     /// A daemon from before images existed sends no such key, and one from before listeners
-    /// existed sends no `listener` key.
+    /// existed sends no `listener` key. A missing `hosts` key means that no host reports.
     ///
     /// - Parameter decoder: The decoder.
     /// - Throws: `DecodingError` when a key is missing or holds a value of the wrong type.
@@ -459,6 +465,7 @@ public struct PoolSummary: Codable, Sendable, Equatable {
         queue = try container.decode([QueuedSummary].self, forKey: .queue)
         images = try container.decodeIfPresent([ImageSummary].self, forKey: .images) ?? []
         listener = try container.decodeIfPresent(ListenerSummary.self, forKey: .listener)
+        hosts = try container.decodeIfPresent([HostSummary].self, forKey: .hosts) ?? []
     }
 
     /// The JSON keys of the summary.
@@ -473,6 +480,8 @@ public struct PoolSummary: Codable, Sendable, Equatable {
         case images
         /// The `listener` key.
         case listener
+        /// The `hosts` key.
+        case hosts
     }
 }
 
@@ -491,16 +500,51 @@ public struct ListenerSummary: Codable, Sendable, Equatable {
     /// The daemon tries again after ``PeerSettings/retryInterval``.
     public var problem: String?
 
+    /// The ranges of addresses that may connect in CIDR notation, such as `192.0.2.0/24`, or an
+    /// empty array when every address may connect.
+    ///
+    /// The ranges follow the order of ``PeerSettings/allowedSources``.
+    public var allowedSources: [String]
+
     /// Creates a summary of the listener.
     ///
     /// - Parameters:
     ///   - address: The address that the listener binds to.
     ///   - port: The port of the listener, or the port that the daemon tries.
     ///   - problem: Why the daemon does not listen, or `nil` while it listens.
-    public init(address: String, port: UInt16, problem: String?) {
+    ///   - allowedSources: The ranges of addresses that may connect, or an empty array for every
+    ///     address.
+    public init(address: String, port: UInt16, problem: String?, allowedSources: [String] = []) {
         self.address = address
         self.port = port
         self.problem = problem
+        self.allowedSources = allowedSources
+    }
+
+    /// Decodes a summary and treats a missing `allowed_sources` key as every address.
+    ///
+    /// A daemon from before the ranges existed sends no such key.
+    ///
+    /// - Parameter decoder: The decoder.
+    /// - Throws: `DecodingError` when a key is missing or holds a value of the wrong type.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        address = try container.decode(String.self, forKey: .address)
+        port = try container.decode(UInt16.self, forKey: .port)
+        problem = try container.decodeIfPresent(String.self, forKey: .problem)
+        allowedSources = try container.decodeIfPresent([String].self, forKey: .allowedSources) ?? []
+    }
+
+    /// The JSON keys of the summary.
+    private enum CodingKeys: String, CodingKey {
+        /// The `address` key.
+        case address
+        /// The `port` key.
+        case port
+        /// The `problem` key.
+        case problem
+        /// The `allowed_sources` key.
+        case allowedSources = "allowed_sources"
     }
 }
 
@@ -542,11 +586,15 @@ public enum PoolRequest: Sendable, Equatable, Codable {
     /// The client that pairs with the code may ask for priorities up to `priorityCeiling`. A Mac
     /// that is already paired keeps its own ceiling.
     ///
+    /// If `mayHost` is set, the Mac that pairs may also send ``report(_:)``, and this daemon then
+    /// acts as its coordinator. A Mac that is already paired gains this right from such a code.
+    ///
     /// - Parameters:
     ///   - address: The host's address that the code carries to clients, such as
     ///     `example.local`, or `nil` for the address that the daemon listens on.
     ///   - priorityCeiling: The highest priority that the client may ask for, 0 or more.
-    case invite(address: String? = nil, priorityCeiling: Int = 0)
+    ///   - mayHost: Whether the Mac that pairs may report to this daemon as a host.
+    case invite(address: String? = nil, priorityCeiling: Int = 0, mayHost: Bool = false)
 
     /// Pairs the sending Mac with the host.
     ///
@@ -577,6 +625,20 @@ public enum PoolRequest: Sendable, Equatable, Codable {
     ///     name, because each Mac chooses its own name and two Macs may choose the same one.
     ///   - endLeases: Whether the daemon also ends the Mac's detached leases.
     case revoke(key: String, endLeases: Bool = false)
+
+    /// Lets a revoked Mac connect again.
+    ///
+    /// Only the local user may unblock a Mac. The daemon clears the block of the Mac's record and
+    /// keeps the record's other fields, so the Mac keeps its name and priority ceiling. It also
+    /// drops a block that it keeps only in memory. The Mac then connects with its key as before and
+    /// needs no new pairing code. The daemon replies with ``PoolReply/unblocked(_:)``, also for a
+    /// Mac that was not blocked.
+    ///
+    /// If the save of the list fails, the daemon reads the list again. When the record there is
+    /// not blocked, the request succeeds. Otherwise it fails, and the Mac stays blocked.
+    ///
+    /// - Parameter key: The Mac's ``KeyFingerprint/shortKey`` or its full fingerprint.
+    case unblock(key: String)
 
     /// Asks the host to forget the sending Mac.
     ///
@@ -628,6 +690,29 @@ public enum PoolRequest: Sendable, Equatable, Codable {
     /// every ``PoolClient/heartbeatInterval``.
     case heartbeat
 
+    /// Tells the coordinator the sending host's state.
+    ///
+    /// Only a paired Mac whose record allows it may report. See ``TrustedClient/mayHost``. The
+    /// coordinator sends no reply to a report it accepts. The latest report of each host replaces
+    /// the earlier one and appears in ``PoolSummary/hosts`` until the host's connection closes.
+    ///
+    /// - Parameter report: The host's state.
+    case report(HostReport)
+
+    /// Tells the coordinator that this host accepted a lease that the coordinator placed on it.
+    ///
+    /// The host sends it in answer to ``PoolReply/grant(_:)``. See ``HostGrant``.
+    ///
+    /// - Parameter ticket: The ticket of the grant.
+    case granted(ticket: UInt64)
+
+    /// Tells the coordinator that this host refused a lease that the coordinator placed on it.
+    ///
+    /// - Parameters:
+    ///   - ticket: The ticket of the grant.
+    ///   - reason: Why the host refused.
+    case declined(ticket: UInt64, reason: String)
+
     /// The JSON keys of a request.
     private enum CodingKeys: String, CodingKey {
         /// The kind of request.
@@ -640,11 +725,19 @@ public enum PoolRequest: Sendable, Equatable, Codable {
         case address
         /// The priority ceiling of an invitation.
         case priorityCeiling = "priority_ceiling"
+        /// Whether the Mac that pairs with an invitation may report as a host.
+        case mayHost = "may_host"
+        /// The report of a host.
+        case report
+        /// The ticket of a grant.
+        case ticket
+        /// Why a host refused a grant.
+        case reason
         /// The secret of a pairing.
         case secret
         /// The name of a pairing Mac.
         case name
-        /// The key of a Mac to revoke.
+        /// The key of a Mac to revoke or unblock.
         case key
         /// Whether a revocation or a request to forget ends leases.
         case endLeases = "end_leases"
@@ -672,6 +765,7 @@ public enum PoolRequest: Sendable, Equatable, Codable {
             self = try .invite(
                 address: container.decodeIfPresent(String.self, forKey: .address),
                 priorityCeiling: container.decodeIfPresent(Int.self, forKey: .priorityCeiling) ?? 0,
+                mayHost: container.decodeIfPresent(Bool.self, forKey: .mayHost) ?? false,
             )
         case "pair":
             self = try .pair(
@@ -683,6 +777,8 @@ public enum PoolRequest: Sendable, Equatable, Codable {
                 key: container.decode(String.self, forKey: .key),
                 endLeases: container.decodeIfPresent(Bool.self, forKey: .endLeases) ?? false,
             )
+        case "unblock":
+            self = try .unblock(key: container.decode(String.self, forKey: .key))
         case "forget":
             self = try .forget(endLeases: container.decodeIfPresent(Bool.self, forKey: .endLeases) ?? false)
         case "connect":
@@ -691,6 +787,15 @@ public enum PoolRequest: Sendable, Equatable, Codable {
             self = try .access(container.decode(LeaseID.self, forKey: .lease))
         case "heartbeat":
             self = .heartbeat
+        case "report":
+            self = try .report(container.decode(HostReport.self, forKey: .report))
+        case "granted":
+            self = try .granted(ticket: container.decode(UInt64.self, forKey: .ticket))
+        case "declined":
+            self = try .declined(
+                ticket: container.decode(UInt64.self, forKey: .ticket),
+                reason: container.decode(String.self, forKey: .reason),
+            )
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .request,
@@ -721,10 +826,11 @@ public enum PoolRequest: Sendable, Equatable, Codable {
             try container.encode(id, forKey: .lease)
         case .status:
             try container.encode("status", forKey: .request)
-        case let .invite(address, priorityCeiling):
+        case let .invite(address, priorityCeiling, mayHost):
             try container.encode("invite", forKey: .request)
             try container.encodeIfPresent(address, forKey: .address)
             try container.encode(priorityCeiling, forKey: .priorityCeiling)
+            try container.encode(mayHost, forKey: .mayHost)
         case let .pair(secret, name):
             try container.encode("pair", forKey: .request)
             try container.encode(secret, forKey: .secret)
@@ -733,6 +839,9 @@ public enum PoolRequest: Sendable, Equatable, Codable {
             try container.encode("revoke", forKey: .request)
             try container.encode(key, forKey: .key)
             try container.encode(endLeases, forKey: .endLeases)
+        case let .unblock(key):
+            try container.encode("unblock", forKey: .request)
+            try container.encode(key, forKey: .key)
         case let .forget(endLeases):
             try container.encode("forget", forKey: .request)
             try container.encode(endLeases, forKey: .endLeases)
@@ -744,6 +853,16 @@ public enum PoolRequest: Sendable, Equatable, Codable {
             try container.encode(id, forKey: .lease)
         case .heartbeat:
             try container.encode("heartbeat", forKey: .request)
+        case let .report(report):
+            try container.encode("report", forKey: .request)
+            try container.encode(report, forKey: .report)
+        case let .granted(ticket):
+            try container.encode("granted", forKey: .request)
+            try container.encode(ticket, forKey: .ticket)
+        case let .declined(ticket, reason):
+            try container.encode("declined", forKey: .request)
+            try container.encode(ticket, forKey: .ticket)
+            try container.encode(reason, forKey: .reason)
         }
     }
 }
@@ -957,10 +1076,32 @@ public enum PoolReply: Sendable, Equatable, Codable {
     ///   - leases: The number of the Mac's leases that the revocation ended.
     case revoked(PairedMac, connections: Int, leases: Int)
 
+    /// The host lets a paired Mac connect again.
+    ///
+    /// - Parameter mac: The Mac with the name in the host's record.
+    case unblocked(PairedMac)
+
     /// The host forgot the sending Mac and closes its connections.
     ///
     /// - Parameter leases: The number of the Mac's leases that the request ended.
     case forgotten(leases: Int)
+
+    /// Places a lease on the receiving host, from its coordinator.
+    ///
+    /// The coordinator sends it on the connection on which the host reports. The host answers
+    /// with ``PoolRequest/granted(ticket:)`` or ``PoolRequest/declined(ticket:reason:)``.
+    ///
+    /// - Parameter grant: The lease's client, source, and priority.
+    case grant(HostGrant)
+
+    /// Sends the client of a coordinator to the host that accepted its lease.
+    ///
+    /// The coordinator sends it in answer to ``PoolRequest/lease(_:)`` after the host accepted the
+    /// coordinator's grant. The client then connects to the host and sends the same lease request
+    /// there within 60 seconds.
+    ///
+    /// - Parameter host: The host's name, key, and listener.
+    case placed(PlacedHost)
 
     /// The JSON keys of a reply.
     private enum CodingKeys: String, CodingKey {
@@ -980,7 +1121,7 @@ public enum PoolReply: Sendable, Equatable, Codable {
         case code
         /// The end of an invitation.
         case expiresAt = "expires_at"
-        /// The Mac on the other side of a pairing, or the revoked Mac.
+        /// The Mac on the other side of a pairing, or the revoked or unblocked Mac.
         case mac
         /// The number of connections that a revocation closed.
         case connections
@@ -988,6 +1129,10 @@ public enum PoolReply: Sendable, Equatable, Codable {
         case leases
         /// The access to a lease's guest.
         case guest
+        /// A lease that the coordinator places on a host.
+        case grant
+        /// The host that accepted a lease of the coordinator.
+        case host
     }
 
     /// Decodes a reply.
@@ -1041,8 +1186,14 @@ public enum PoolReply: Sendable, Equatable, Codable {
                 connections: container.decode(Int.self, forKey: .connections),
                 leases: container.decode(Int.self, forKey: .leases),
             )
+        case "unblocked":
+            self = try .unblocked(container.decode(PairedMac.self, forKey: .mac))
         case "forgotten":
             self = try .forgotten(leases: container.decode(Int.self, forKey: .leases))
+        case "grant":
+            self = try .grant(container.decode(HostGrant.self, forKey: .grant))
+        case "placed":
+            self = try .placed(container.decode(PlacedHost.self, forKey: .host))
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .reply,
@@ -1070,7 +1221,10 @@ public enum PoolReply: Sendable, Equatable, Codable {
         case .alreadyPaired: "already_paired"
         case .wrongCode: "wrong_code"
         case .revoked: "revoked"
+        case .unblocked: "unblocked"
         case .forgotten: "forgotten"
+        case .grant: "grant"
+        case .placed: "placed"
         }
     }
 
@@ -1103,7 +1257,7 @@ public enum PoolReply: Sendable, Equatable, Codable {
         case let .invitation(code, expiresAt):
             try container.encode(code, forKey: .code)
             try container.encode(expiresAt, forKey: .expiresAt)
-        case let .paired(mac), let .alreadyPaired(mac):
+        case let .paired(mac), let .alreadyPaired(mac), let .unblocked(mac):
             try container.encode(mac, forKey: .mac)
         case .wrongCode:
             break
@@ -1113,6 +1267,10 @@ public enum PoolReply: Sendable, Equatable, Codable {
             try container.encode(leases, forKey: .leases)
         case let .forgotten(leases):
             try container.encode(leases, forKey: .leases)
+        case let .grant(grant):
+            try container.encode(grant, forKey: .grant)
+        case let .placed(host):
+            try container.encode(host, forKey: .host)
         }
     }
 }

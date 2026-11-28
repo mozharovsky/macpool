@@ -171,12 +171,13 @@ connections. If the guest refuses the connection, a paired Mac's failure names n
 ### Pairing
 
 A client Mac pairs with a host once, with a ``PairingCode``. The local user asks the daemon for a
-code with ``PoolRequest/invite(address:priorityCeiling:)``. The code carries the host's address
+code with ``PoolRequest/invite(address:priorityCeiling:mayHost:)``. The code carries the host's address
 and port, the first 128 bits of the digest of the host's key, and a secret of 128 bits. Without an
 address, the code carries the address that the daemon listens on. Pass it to
 the person who pairs the client, because anyone with the code can pair in that client's place. The
 client gets the invitation's priority ceiling when the host records it. A Mac that the host
-already knows keeps its record and its ceiling.
+already knows keeps its record and its ceiling. An invitation with `mayHost` set lets the Mac
+report as a host, and a Mac that the host already knows gains that right from it.
 
 ``PoolClient/pair(using:name:directory:timeout:)`` checks the host's key against the code before
 it sends the secret. The host then adds the client to `clients.json`, and the client adds the
@@ -198,7 +199,7 @@ the invitation ends, the daemon logs how many wrong secrets it received.
 If a pairing fails after the host recorded the client, the client pairs again with a new code. For
 example, the host's reply may never arrive. The host then leaves its record of the client
 unchanged, and the inviting connection receives ``PoolReply/alreadyPaired(_:)``. A blocked client
-cannot pair again.
+cannot pair again until the local user unblocks it.
 
 If the save of `clients.json` fails, the daemon reads the list again, because a save can fail after
 the rename that puts the new list in place. When the list holds the new record unchanged, the
@@ -233,8 +234,12 @@ asks for the full key.
 
 A revocation marks the record as blocked and keeps its other fields. The daemon then closes every
 connection of the client. The client's waiting requests leave the queue, and its leases end. Only a
-detached lease whose VM was ready runs on until it expires, unless `endLeases` is set. Nothing
-unblocks a client. It cannot pair again while its record stays in `clients.json`.
+detached lease whose VM was ready runs on until it expires, unless `endLeases` is set. The client
+cannot connect or pair again while its record stays blocked.
+
+The local user lets a revoked client in again with ``PoolRequest/unblock(key:)``. The daemon clears
+the block and keeps the record's name and priority ceiling. It also drops a block that it keeps in
+memory. The client then connects with its key as before and needs no new code.
 
 If the first save of the block fails, the daemon saves it once more after it closed the connections.
 If that save fails too, the daemon reads the list again, because a save can fail after the rename
@@ -265,6 +270,33 @@ When the list no longer names the client, the daemon forgets the client. Otherwi
 fails and the daemon changes nothing. The daemon refuses this request from a blocked client. A
 blocked record therefore stays. After the host forgot the client, or when the host cannot be
 reached, ``TrustedHost/remove(_:from:)`` removes the host from the client's list.
+
+### Coordinators
+
+A daemon that listens for paired Macs can act as the coordinator of other hosts. A host pairs with
+the coordinator like a client, with a code from an invitation that sets `mayHost`. The host's
+daemon then names the coordinator in ``PeerSettings/coordinator``. While the host listens, it
+connects to the coordinator and sends ``PoolRequest/report(_:)`` every 10 seconds. The report holds
+the listener's address and port, the slots, leases, and queued requests, and the names of the
+offered sources.
+
+The host computes ``HostReport/available`` itself, so the coordinator keeps no rule about which
+hosts may take leases. The coordinator keeps each host's last report in memory while the host's
+connection stays open. Every client of the coordinator sees the reports in ``PoolSummary/hosts``.
+After a restart of the coordinator, the hosts connect again and report within one interval.
+
+A coordinator places a lease on a host with ``PoolReply/grant(_:)`` on the host's connection. The
+host answers with ``PoolRequest/granted(ticket:)`` or ``PoolRequest/declined(ticket:reason:)``. An
+accepted grant lasts 60 seconds and takes one of the host's available slots. Until then, the host
+admits the Mac that the grant names without a record in its list of paired clients, and serves it
+one lease of the granted source. The lease records the coordinator. The Mac may attach to it again
+and reach its guest while the host's list of paired hosts names the coordinator.
+
+When a paired Mac asks the coordinator for a source that a host reports, the coordinator keeps the
+request in a queue of its own. It sends a grant to the host with the most available slots, and it
+serves the request itself when it offers the source and has at least as many. After the host
+accepts, the Mac gets ``PoolReply/placed(_:)``. The Mac then records the host with
+``TrustedHost/introduce(_:in:)`` and sends the same request to the host.
 
 ### Supervisors
 
@@ -370,6 +402,10 @@ rewrites the file in version 2 before any lease changes. An earlier build then r
 - ``PoolSummary``
 - ``ListenerSummary``
 - ``ImageSummary``
+- ``HostReport``
+- ``HostSummary``
+- ``HostGrant``
+- ``PlacedHost``
 
 ### Supervisors
 

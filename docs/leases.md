@@ -59,6 +59,9 @@ $macpool daemon install --listen 192.0.2.20 --offer base="$PWD/.cache/vms/base" 
   --allow-from 192.0.2.0/24
 ```
 
+`list` then also prints `allowing connections only from 192.0.2.0/24`, and `list --json` has the
+ranges under `listener.allowed_sources`.
+
 A paired Mac leases only the sources that `--offer` names, by their names. It can't share a
 directory of this Mac with its guest.
 
@@ -136,7 +139,7 @@ The host prints `paired` with the client's short key, and the client prints the 
 line with `macpool host revoke`.
 
 If `pool add` fails after the host printed `paired`, this Mac may have paired anyway. A revoked Mac
-can't pair again, so don't revoke yet. Run `host invite` and `pool add` again. The host prints
+can't pair again until `host unblock`, so don't revoke yet. Run `host invite` and `pool add` again. The host prints
 `already paired` for a Mac that paired before. The new `this_mac=` line then shows whether the
 first `paired` line named this Mac.
 [Commands](commands.md#host-invite) describes the pairing commands.
@@ -172,6 +175,69 @@ ended the lease by then.
 If the host doesn't confirm the release when the command after `--` ends, `lease` prints a warning
 and still exits with the command's status. At Control-C, it fails instead. The host ends the lease
 60 seconds after it notices the closed connection.
+
+## Coordinating hosts
+
+A coordinator is a daemon that knows the other hosts of the pool. Each host connects to it and
+reports its free slots and sources every 10 seconds. Any Mac can be the coordinator, and it can
+run VMs itself. Pick one that stays awake.
+
+On the coordinator, start the daemon with `--listen` and print a code for each host with
+`--may-host`.
+
+```sh
+$macpool host invite --may-host
+```
+
+On the host, add the coordinator with the code and name it in `--coordinator` next to `--listen`
+and `--offer`. `--coordinator` takes a name or short key from `macpool pool list`, so replace
+`hub` below with the coordinator's name. The host connects to the coordinator only while its own
+listener is up, because the coordinator's clients connect to that listener.
+
+```sh
+pbpaste | $macpool pool add
+$macpool daemon install --listen 192.0.2.30 --offer base="$PWD/.cache/vms/base" --coordinator hub
+```
+
+`list` on the coordinator, and `list --pool` on any Mac paired with it, then prints a table of the
+hosts with their addresses, free slots, leases, queued requests, sources, and the age of their last
+report. `list --json` has the same data under `hosts`.
+
+```text
+HOST                     ADDRESS          AVAILABLE  SLOTS  LEASES  QUEUED  REPORTED  SOURCES
+5cqb-u2vs-6fla-ylrd mini 192.0.2.30:7373  1          2      1       0       4s ago    base
+```
+
+`AVAILABLE` is the number of leases that the host can start now. The host computes it, and the
+coordinator keeps no list of hosts that may take leases. A host leaves the table when its
+connection to the coordinator closes. The coordinator keeps the reports only in memory, so the
+hosts report again within 10 seconds after it restarts.
+
+A Mac paired with the coordinator leases through it with `--pool`. The coordinator sends the
+request to the host with the most free slots that offers the source. The coordinator counts as a
+host too when it offers the source, and it wins a tie.
+
+```sh
+$macpool lease --pool hub --from base --detach
+```
+
+```text
+placed host=5cqb-u2vs-6fla-ylrd
+lease_id=0a1b2c3d
+```
+
+`lease` records the host in this Mac's list of paired hosts and then leases from the host itself.
+Give the host's short key to `--pool` in `ssh`, `renew`, and `release` for that lease. The host
+admits the Mac because it trusts its coordinator. It serves the Mac only for leases that the
+coordinator placed, and only while its own list of paired hosts names the coordinator. The host's
+record stays in this Mac's list. Remove it with `pool remove --local`, because the host has no
+record of this Mac to forget.
+
+When no host has a free slot, the request waits in the coordinator's queue and `lease` prints
+`queued position=N`. `list --pool` on the coordinator shows the waiting requests after its own. If
+a host declines a request or doesn't answer within 5 seconds, it gets the request again only after
+its next report. If the coordinator is down, lease from a host directly with `--pool HOST`. That
+works only for a host that this Mac paired with itself.
 
 ## Restarts
 

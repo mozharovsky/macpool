@@ -25,6 +25,19 @@ struct PairingCommandTests {
         let clients = try TrustedClient.paired(in: host.directory)
         #expect(clients.map(\.key) == [key])
         #expect(clients.first?.priorityCeiling == 3)
+        #expect(clients.first?.mayHost == false)
+        await host.stop()
+    }
+
+    /// Lets the Mac that pairs report as a host with `--may-host`.
+    @Test func invitesAHost() async throws {
+        let host = try await PairingDaemon()
+        let invitation = try await host.invite("--may-host")
+        let client = try host.clientDirectory()
+        _ = try await PoolClient.pair(using: invitation.code, name: "mini", directory: client)
+        let key = try PairingDaemon.key(of: client)
+        #expect(try await invitation.finish() == ["paired \(PeerText.name("mini", key: key))"])
+        #expect(try TrustedClient.paired(in: host.directory).map(\.mayHost) == [true])
         await host.stop()
     }
 
@@ -114,6 +127,25 @@ struct PairingCommandTests {
             try await unknown.lines()
         }
         #expect(error?.description.contains("no paired Mac has the key aaaa-aaaa-aaaa-aaaa") == true)
+        await host.stop()
+    }
+
+    /// Unblocks a revoked Mac by its short key in any case and prints the Mac.
+    @Test func unblocksAMac() async throws {
+        let host = try await PairingDaemon()
+        let client = try await host.pairedClient()
+        let key = try PairingDaemon.key(of: client)
+        let revoke = try #require(
+            try Macpool.parseAsRoot(["host", "revoke", "--data-dir", host.path, key.shortKey]) as? HostRevokeCommand,
+        )
+        _ = try await revoke.lines()
+
+        let unblock = try #require(
+            try Macpool.parseAsRoot(["host", "unblock", "--data-dir", host.path, key.shortKey.uppercased()])
+                as? HostUnblockCommand,
+        )
+        #expect(try await unblock.lines() == ["unblocked \(PeerText.name("runner", key: key))"])
+        #expect(try TrustedClient.paired(in: host.directory).first?.isBlocked == false)
         await host.stop()
     }
 
