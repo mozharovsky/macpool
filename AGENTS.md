@@ -176,9 +176,11 @@ add each later change on top with `gh stack add`, and open the pull requests wit
 `gh stack submit` or link existing ones with `gh stack link`. Each branch in the stack builds and
 passes its checks on its own.
 
-A pushed branch is never rewritten, so never force-push. Review fixes arrive as new commits on
-the branch they fix. Merge that branch into each branch above it instead of rebasing.
-`gh stack rebase` and `gh stack sync` rewrite branches, so use them only before the first push.
+Never force-push a branch after its first push. Review fixes arrive as new commits on the branch
+they fix. Merge that branch into each branch above it instead of rebasing. `gh stack rebase` and
+`gh stack sync` rewrite branches, so use them only before the first push. If the stack needs a
+rebase before it merges, start the cascading rebase that GitHub runs from the pull request
+instead of rebasing locally.
 
 ## Never do
 
