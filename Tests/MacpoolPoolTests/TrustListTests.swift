@@ -182,6 +182,26 @@ struct TrustListTests {
         #expect(try TrustedHost.forget([idle], in: directory).isEmpty)
     }
 
+    /// Keeps the change of an update that waits for the lock while another update runs.
+    @Test func keepsAChangeThatWaitsForTheLock() throws {
+        let root = try ShortDirectory()
+        let directory = PoolDirectory(root: root.url.appending(path: "pool", directoryHint: .isDirectory))
+        let first = TrustedHost(key: randomKey(), name: "first", address: "192.0.2.10", port: 7373, pairedAt: Date())
+        let other = TrustedHost(key: randomKey(), name: "other", address: "192.0.2.11", port: 7373, pairedAt: Date())
+        let finished = DispatchSemaphore(value: 0)
+        try TrustList<TrustedHost>.update(in: directory) { hosts throws(PoolError) in
+            DispatchQueue.global().async {
+                _ = try? TrustList<TrustedHost>.update(in: directory) { $0.insert(other) }
+                finished.signal()
+            }
+            // Without the lock, the other update saves its record meanwhile, and this save drops it.
+            Thread.sleep(forTimeInterval: 0.3)
+            hosts.insert(first)
+        }
+        #expect(finished.wait(timeout: .now() + 10) == .success)
+        #expect(try TrustedHost.paired(in: directory).map(\.name) == ["first", "other"])
+    }
+
     /// Removes one host and leaves the list alone for a key that it does not hold.
     @Test func removesAHost() throws {
         let root = try ShortDirectory()

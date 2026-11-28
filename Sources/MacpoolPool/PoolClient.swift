@@ -264,15 +264,15 @@ public enum PoolClient {
         watchdog.cancel()
         switch reply {
         case let .paired(host)? where host.key == hostKey && PairedMac.isValidName(host.name):
-            var hosts = try TrustList<TrustedHost>.load(from: directory)
-            hosts.insert(TrustedHost(
-                key: hostKey,
-                name: host.name,
-                address: code.address,
-                port: code.port,
-                pairedAt: Date(),
-            ))
-            try hosts.save(to: directory)
+            try TrustList<TrustedHost>.update(in: directory) { hosts throws(PoolError) in
+                hosts.insert(TrustedHost(
+                    key: hostKey,
+                    name: host.name,
+                    address: code.address,
+                    port: code.port,
+                    pairedAt: Date(),
+                ))
+            }
             return host
         case let .paired(host)? where host.key == hostKey:
             throw .malformedMessage(reason: "the host's name has characters that macOS on this Mac does not accept. "
