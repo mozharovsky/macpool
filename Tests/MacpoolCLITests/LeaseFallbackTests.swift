@@ -98,7 +98,7 @@ struct LeaseFallbackTests {
             available: 0,
             sources: ["base"],
         )))
-        #expect(await Self.eventually { await east.daemon.summary().hosts.count == 1 })
+        #expect(await eventually { await east.daemon.summary().hosts.count == 1 })
         await hub.stop()
 
         let command = try #require(
@@ -107,7 +107,7 @@ struct LeaseFallbackTests {
             ]) as? LeaseCommand,
         )
         let run = Task { try await command.run() }
-        #expect(await Self.eventually { await east.daemon.summary().queue.map(\.source) == ["base"] })
+        #expect(await eventually { await east.daemon.summary().queue.map(\.source) == ["base"] })
         run.cancel()
         _ = await run.result
         await west.stop()
@@ -154,20 +154,5 @@ struct LeaseFallbackTests {
         let options = host.map { ["--pool", $0, "--from", "base"] } ?? ["--from", "/tmp/base"]
         let command = try #require(try Macpool.parseAsRoot(["lease"] + options) as? LeaseCommand)
         return command.selection
-    }
-
-    /// Waits up to 10 seconds for a condition.
-    ///
-    /// - Parameter condition: The condition.
-    /// - Returns: Whether the condition held before the deadline.
-    private static func eventually(_ condition: () async -> Bool) async -> Bool {
-        let deadline = ContinuousClock.now + .seconds(10)
-        while ContinuousClock.now < deadline {
-            if await condition() {
-                return true
-            }
-            try? await Task.sleep(for: .milliseconds(20))
-        }
-        return false
     }
 }

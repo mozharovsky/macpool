@@ -142,6 +142,13 @@ public struct LeaseTerms: Codable, Sendable, Equatable {
     /// VM is first ready, because the client then never learned the lease's identifier.
     public var detached: Bool
 
+    /// The identifier that names the request when the client sends it again, or `nil`.
+    ///
+    /// A client that lost its connection while the request waited sends the same terms again on
+    /// a new connection. The daemon then gives the waiting request to the new connection instead
+    /// of queuing a second one. Only the Mac that sent the request can take it over.
+    public var requestID: UUID?
+
     /// The JSON keys of the terms.
     private enum CodingKeys: String, CodingKey {
         /// The `source` key.
@@ -164,6 +171,8 @@ public struct LeaseTerms: Codable, Sendable, Equatable {
         case bootTimeout = "boot_timeout_seconds"
         /// The `detached` key.
         case detached
+        /// The `request_id` key.
+        case requestID = "request_id"
     }
 
     /// Creates terms from their values.
@@ -177,6 +186,7 @@ public struct LeaseTerms: Codable, Sendable, Equatable {
     ///   - sharedDirectoryIsReadOnly: Whether the guest can only read the shared directory.
     ///   - bootTimeout: The longest wait for each boot, in seconds.
     ///   - detached: Whether the lease outlives the client's connection once it is ready.
+    ///   - requestID: The identifier that names the request when the client sends it again.
     public init(
         source: String,
         timeToLive: Int,
@@ -186,6 +196,7 @@ public struct LeaseTerms: Codable, Sendable, Equatable {
         sharedDirectoryIsReadOnly: Bool = false,
         bootTimeout: Int = 900,
         detached: Bool = false,
+        requestID: UUID? = nil,
     ) {
         self.source = source
         self.timeToLive = timeToLive
@@ -195,6 +206,7 @@ public struct LeaseTerms: Codable, Sendable, Equatable {
         self.sharedDirectoryIsReadOnly = sharedDirectoryIsReadOnly
         self.bootTimeout = bootTimeout
         self.detached = detached
+        self.requestID = requestID
     }
 
     /// Decodes terms and reads the shared directory from whichever of its two keys is present.
@@ -210,6 +222,7 @@ public struct LeaseTerms: Codable, Sendable, Equatable {
         restartPolicy = try container.decode(RestartPolicy.self, forKey: .restartPolicy)
         bootTimeout = try container.decode(Int.self, forKey: .bootTimeout)
         detached = try container.decode(Bool.self, forKey: .detached)
+        requestID = try container.decodeIfPresent(UUID.self, forKey: .requestID)
         let writable = try container.decodeIfPresent(String.self, forKey: .sharedDirectory)
         let readOnly = try container.decodeIfPresent(String.self, forKey: .readOnlySharedDirectory)
         guard writable == nil || readOnly == nil else {
@@ -235,6 +248,7 @@ public struct LeaseTerms: Codable, Sendable, Equatable {
         try container.encode(restartPolicy, forKey: .restartPolicy)
         try container.encode(bootTimeout, forKey: .bootTimeout)
         try container.encode(detached, forKey: .detached)
+        try container.encodeIfPresent(requestID, forKey: .requestID)
         try container.encodeIfPresent(
             sharedDirectory,
             forKey: sharedDirectoryIsReadOnly ? .readOnlySharedDirectory : .sharedDirectory,

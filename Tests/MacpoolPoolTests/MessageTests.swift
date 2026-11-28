@@ -205,6 +205,18 @@ struct MessageTests {
         }
     }
 
+    /// Writes the request's identifier only when the terms have one.
+    @Test func encodesTheRequestIdentifierWhenPresent() throws {
+        let requestID = try #require(UUID(uuidString: "6F9619FF-8B86-D011-B42D-00CF4FC964FF"))
+        let terms = LeaseTerms(source: "base", timeToLive: 60, requestID: requestID)
+        let text = try String(decoding: MessageCoding.encoder.encode(terms), as: UTF8.self)
+        #expect(text.contains(#""request_id":"6F9619FF-8B86-D011-B42D-00CF4FC964FF""#), "\(text)")
+        #expect(try MessageCoding.decoder.decode(LeaseTerms.self, from: Data(text.utf8)) == terms)
+
+        let plain = try MessageCoding.encoder.encode(LeaseTerms(source: "base", timeToLive: 60))
+        #expect(!String(decoding: plain, as: UTF8.self).contains("request_id"))
+    }
+
     /// Writes the supervisor protocol version into every status and requires it when reading.
     @Test func carriesSupervisorProtocolVersion() throws {
         let status = SupervisorStatus(phase: .ready, address: "192.168.64.2")

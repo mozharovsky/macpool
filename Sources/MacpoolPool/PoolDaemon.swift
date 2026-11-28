@@ -425,6 +425,9 @@ public actor PoolDaemon {
     static let reportInterval = Duration.seconds(10)
 
     /// The lease requests of paired Macs that wait for a host that reports to this daemon.
+    ///
+    /// The daemon stores the queue with the leases. After a restart, the stored requests wait for
+    /// their Macs to send them again.
     private var placements = PlacementQueue()
 
     /// Whether ``placeWaiting()`` runs.
@@ -501,6 +504,7 @@ public actor PoolDaemon {
             throw error
         }
         ledger = LeaseLedger(policy: configuration.policy, directory: configuration.directory, state: state)
+        placements = PlacementQueue(restoring: state.placements, at: configuration.awakeTime())
         self.configuration = configuration
         loggedPhases = ledger.leases.mapValues(\.phase)
     }
@@ -624,6 +628,12 @@ public actor PoolDaemon {
         let expired = placements.expireGrants(at: awake)
         for request in expired {
             configuration.logger.notice("A host did not answer a lease that this coordinator placed", metadata: [
+                "owner": "\(request.key)",
+                "source": "\(request.terms.source)",
+            ])
+        }
+        for request in placements.removeAbandoned(at: awake) {
+            configuration.logger.notice("A Mac did not return to its request in this coordinator's queue", metadata: [
                 "owner": "\(request.key)",
                 "source": "\(request.terms.source)",
             ])
@@ -1512,14 +1522,15 @@ public actor PoolDaemon {
     ///
     /// The client's queued requests leave the queue, its leases wait for another connection as
     /// ``LeaseLedger/clientDisconnected(_:owner:awake:)`` describes, and a host that reported on
-    /// the connection leaves ``hostRegistry``.
+    /// the connection leaves ``hostRegistry``. Its requests in ``placements`` wait for the Mac as
+    /// ``PlacementQueue/disconnect(_:at:)`` describes.
     ///
     /// - Parameters:
     ///   - client: The client whose connection ended.
     ///   - owner: Who the client acted for.
     ///   - awake: The current time on ``Configuration/awakeTime``.
     private func clientGone(_ client: ClientID, owner: LeaseOwner, awake: SuspendingClock.Instant) {
-        placements.remove(client: client)
+        placements.disconnect(client, at: awake)
         let withdrawn = forgetHost(on: client)
         perform(ledger.clientDisconnected(client, owner: owner, awake: awake))
         announceWaiting(withdrawn)
@@ -1613,8 +1624,15 @@ public actor PoolDaemon {
         do throws(PoolError) {
             switch request {
             case let .lease(terms):
+                // A client that lost its connection sends its queued request again.
+                if let actions = ledger.takeOver(terms.requestID, of: owner, by: client, now: configuration.now()) {
+                    perform(actions)
+                    break
+                }
                 // A paired Mac with a grant from this host's own coordinator was placed here already.
-                if let record, !isIntroduced, coordinatesSource(terms.source),
+                // A stored request returns to the queue before the hosts report again after a restart.
+                if let record, !isIntroduced,
+                   coordinatesSource(terms.source) || placements.holds(terms.requestID, of: record.key),
                    introductionIndex(for: record.key, terms: terms) == nil {
                     try enqueuePlacement(terms, from: client, record: record)
                     break
@@ -2425,6 +2443,9 @@ public actor PoolDaemon {
     /// and its own limits when the Mac sends the request there. If no host can take the request
     /// now, the Mac gets ``PoolReply/queued(position:)``.
     ///
+    /// If the queue already holds the Mac's request with the same ``LeaseTerms/requestID``, the
+    /// request moves to the new connection and keeps its place.
+    ///
     /// - Parameters:
     ///   - terms: The requested terms with the source's offered name.
     ///   - client: The connection that sent the request.
@@ -2438,6 +2459,17 @@ public actor PoolDaemon {
         from client: ClientID,
         record: TrustedClient,
     ) throws(PoolError) {
+        if placements.takeOver(terms.requestID, from: record.key, by: client) {
+            configuration.logger.info("A Mac returned to its request in this coordinator's queue", metadata: [
+                "source": "\(terms.source)",
+                "owner": "\(record.key)",
+            ])
+            placeWaiting()
+            if let position = placements.waitingPosition(of: client) {
+                reply(.queued(position: position), to: client)
+            }
+            return
+        }
         guard terms.sharedDirectory == nil else {
             throw .invalidRequest(reason: "a paired client cannot share a host directory")
         }
@@ -2459,6 +2491,7 @@ public actor PoolDaemon {
             terms: terms,
             since: configuration.now(),
         ))
+        saveState()
         configuration.logger.info("Queued a lease request for a host", metadata: [
             "source": "\(terms.source)",
             "owner": "\(record.key)",
@@ -2493,9 +2526,16 @@ public actor PoolDaemon {
             .map {
                 PlacementQueue.Candidate(key: $0.key, available: $0.report.available, sources: Set($0.report.sources))
             }
+        var leftQueue = false
+        defer {
+            if leftQueue {
+                saveState()
+            }
+        }
         for placement in placements.place(on: candidates, until: awake + Self.grantTimeout) {
             switch placement {
             case let .local(request):
+                leftQueue = true
                 leaseLocally(request)
             case let .remote(grant, host):
                 guard let entry = hostRegistry.entries[host] else {
@@ -2517,13 +2557,13 @@ public actor PoolDaemon {
     ///
     /// - Parameter request: The request that left ``placements``.
     private func leaseLocally(_ request: PlacementQueue.Request) {
-        guard clients[request.client] != nil else {
+        guard let client = request.client, clients[client] != nil else {
             return
         }
         let owner = LeaseOwner.client(request.key)
         do throws(PoolError) {
             guard let record = try pairedRecord(request.key) else {
-                reply(.failure(Self.notAcceptedReason), to: request.client)
+                reply(.failure(Self.notAcceptedReason), to: client)
                 return
             }
             let admitted = try admit(request.terms, from: record)
@@ -2533,13 +2573,13 @@ public actor PoolDaemon {
             ])
             perform(ledger.request(
                 admitted.terms,
-                from: request.client,
+                from: client,
                 owner: owner,
                 sourceName: admitted.sourceName,
                 now: configuration.now(),
             ))
         } catch {
-            reply(.failure(error.description), to: request.client)
+            reply(.failure(error.description), to: client)
         }
     }
 
@@ -2572,17 +2612,21 @@ public actor PoolDaemon {
                 "ticket": "\(ticket)",
             ])
         case let .accepted(request):
+            saveState()
             configuration.logger.info("A host took a lease that this coordinator placed", metadata: [
                 "host": "\(record.key)",
                 "owner": "\(request.key)",
                 "source": "\(request.terms.source)",
             ])
-            reply(.placed(PlacedHost(
-                name: entry.name,
-                key: entry.key,
-                address: entry.report.address,
-                port: entry.report.port,
-            )), to: request.client)
+            // Only a request whose Mac is connected gets a grant.
+            if let client = request.client {
+                reply(.placed(PlacedHost(
+                    name: entry.name,
+                    key: entry.key,
+                    address: entry.report.address,
+                    port: entry.report.port,
+                )), to: client)
+            }
         case let .declined(request):
             configuration.logger.info("A host declined a lease that this coordinator placed", metadata: [
                 "host": "\(record.key)",
@@ -2599,8 +2643,8 @@ public actor PoolDaemon {
     /// - Parameter requests: The requests that lost their grants.
     private func announceWaiting(_ requests: [PlacementQueue.Request]) {
         for request in requests {
-            if let position = placements.waitingPosition(of: request.client) {
-                reply(.queued(position: position), to: request.client)
+            if let client = request.client, let position = placements.waitingPosition(of: client) {
+                reply(.queued(position: position), to: client)
             }
         }
     }
@@ -2812,13 +2856,7 @@ public actor PoolDaemon {
         guard !isShutDown else {
             return
         }
-        do {
-            try store.save(ledger.state)
-            isStateSaved = true
-        } catch {
-            isStateSaved = false
-            configuration.logger.error("The pool state could not be saved", metadata: ["error": "\(error)"])
-        }
+        saveState()
         logChanges()
         refreshIntroducedKeys()
         // The guest's SSH server goes away with the VM, so a stream outlives no change of phase.
@@ -2838,6 +2876,23 @@ public actor PoolDaemon {
             }
         }
         placeWaiting()
+    }
+
+    /// Writes the ledger's leases and the coordinator's queue to the state file.
+    private func saveState() {
+        // A daemon that shut down leaves the state to its successor.
+        guard !isShutDown else {
+            return
+        }
+        var state = ledger.state
+        state.placements = placements.stored
+        do {
+            try store.save(state)
+            isStateSaved = true
+        } catch {
+            isStateSaved = false
+            configuration.logger.error("The pool state could not be saved", metadata: ["error": "\(error)"])
+        }
     }
 
     /// Logs the leases whose phase changed since the last call and the leases that left the pool.

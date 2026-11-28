@@ -168,6 +168,24 @@ struct LeaseLedgerTests {
         #expect(granted.contains(.notify(Self.client(5), .queued(position: 1))))
     }
 
+    /// Gives a queued request to the owner's next connection when it sends the same identifier,
+    /// and tells that connection the request's place.
+    @Test func givesAQueuedRequestToTheOwnersNextConnection() throws {
+        var ledger = Self.ledger(slots: 1)
+        _ = try Self.readyLease(in: &ledger, for: Self.client(1))
+        let owner = try Self.paired("a")
+        var terms = Self.terms()
+        terms.requestID = UUID()
+        _ = ledger.request(terms, from: Self.client(2), owner: owner, now: Self.at(1))
+        _ = ledger.request(Self.terms(), from: Self.client(3), owner: .local, now: Self.at(2))
+
+        #expect(try ledger.takeOver(terms.requestID, of: Self.paired("b"), by: Self.client(4), now: Self.at(3)) == nil)
+        #expect(ledger.takeOver(nil, of: owner, by: Self.client(4), now: Self.at(3)) == nil)
+        let actions = ledger.takeOver(terms.requestID, of: owner, by: Self.client(4), now: Self.at(3))
+        #expect(actions == [.notify(Self.client(4), .queued(position: 1))])
+        #expect(ledger.queue.map(\.client) == [4, 3].map(Self.client))
+    }
+
     /// Queues a paired client's request by arrival among requests of the default priority, so the
     /// local user gets ahead of it only with a higher priority.
     @Test func localUserPassesPairedClientWithHigherPriority() throws {

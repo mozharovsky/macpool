@@ -259,6 +259,9 @@ final class PairingDaemon {
     /// The daemon's data directory.
     let directory: PoolDirectory
 
+    /// The name that the daemon gives Macs that pair with it.
+    let name: String
+
     /// The daemon.
     let daemon: PoolDaemon
 
@@ -273,8 +276,14 @@ final class PairingDaemon {
     /// - Parameters:
     ///   - name: The name that the daemon gives Macs that pair with it.
     ///   - listening: Whether the daemon listens for paired Macs.
+    ///   - awakeTime: The daemon's clock that stops while this Mac sleeps.
     /// - Throws: An error when the daemon does not start or does not listen within 10 seconds.
-    init(name: String = "lab", listening: Bool = true) async throws {
+    init(
+        name: String = "lab",
+        listening: Bool = true,
+        awakeTime: @escaping @Sendable () -> SuspendingClock.Instant = { SuspendingClock().now },
+    ) async throws {
+        self.name = name
         parent = FileManager.default.temporaryDirectory
             .appending(path: "mp-" + UUID().uuidString.prefix(8).lowercased(), directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false)
@@ -284,6 +293,7 @@ final class PairingDaemon {
             directory: directory,
             launcher: ProcessSupervisorLauncher(executable: URL(filePath: "/usr/bin/false")),
             peers: listening ? peers : nil,
+            awakeTime: awakeTime,
             tickInterval: nil,
             logger: Logger(label: "macpool.test") { _ in SwiftLogNoOpLogHandler() },
         ))
@@ -377,6 +387,15 @@ final class PairingDaemon {
         _ = try await invitation.finish()
     }
 
+    /// Connects a paired client Mac to the daemon.
+    ///
+    /// - Parameter client: The client's data directory.
+    /// - Returns: A connection that is ready for requests.
+    /// - Throws: An error when the client has not paired with the daemon or the connection fails.
+    func connect(from client: PoolDirectory) async throws -> MessageChannel {
+        try await PoolClient.connect(to: TrustedHost.named(name, in: client), directory: client)
+    }
+
     /// Returns the fingerprint of the key in a data directory.
     ///
     /// - Parameter directory: The data directory.
@@ -390,6 +409,21 @@ final class PairingDaemon {
     func stop() async {
         await daemon.shutdown()
     }
+}
+
+/// Waits up to 10 seconds for a condition.
+///
+/// - Parameter condition: The condition.
+/// - Returns: Whether the condition held before the deadline.
+func eventually(_ condition: () async -> Bool) async -> Bool {
+    let deadline = ContinuousClock.now + .seconds(10)
+    while ContinuousClock.now < deadline {
+        if await condition() {
+            return true
+        }
+        try? await Task.sleep(for: .milliseconds(20))
+    }
+    return false
 }
 
 /// The lines that a command printed, in order.

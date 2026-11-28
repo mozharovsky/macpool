@@ -41,6 +41,24 @@ struct PoolStoreTests {
         #expect(text.contains("\"source_name\" : \"base\""))
     }
 
+    /// Writes and reads the coordinator's queue, and reads a file without it as an empty queue.
+    @Test func roundTripsPlacements() throws {
+        let directory = try ShortDirectory()
+        let store = PoolStore(file: directory.url.appending(path: "state.json"))
+        let placement = try PlacementQueue.StoredRequest(
+            key: #require(KeyFingerprint(Self.fingerprint)),
+            name: "agent",
+            terms: LeaseTerms(source: "base", timeToLive: 60, requestID: UUID()),
+            since: Date(timeIntervalSince1970: 1_800_000_000),
+        )
+        let state = PoolState(version: PoolState.currentVersion, leases: [], placements: [placement])
+        try store.save(state)
+        #expect(try store.load() == state)
+
+        try Data(#"{"version": 2, "leases": []}"#.utf8).write(to: store.file)
+        #expect(try store.load() == .empty)
+    }
+
     /// Reads a file that lists one lease twice as malformed.
     @Test func rejectsRepeatedLeases() throws {
         let directory = try ShortDirectory()

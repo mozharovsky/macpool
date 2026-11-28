@@ -238,6 +238,11 @@ When no host has a free slot, the request waits in the coordinator's queue and `
 a host declines a request or doesn't answer within 5 seconds, it gets the request again only after
 its next report.
 
+The coordinator stores its queue. If the connection breaks or the coordinator restarts, `lease`
+prints `reconnecting`, connects again for up to 10 minutes, and sends the same request. The request
+keeps its place when `lease` returns within 60 seconds after the coordinator noticed the break or
+started.
+
 If `lease` can't reach the coordinator, it tries the hosts that this Mac paired with itself, in the
 order of `pool list`. It skips the hosts that a coordinator placed a lease on, because they serve
 only leases that their coordinator placed. When a host refuses the request, for example because it
