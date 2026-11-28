@@ -233,7 +233,7 @@ coordinator placed, and only while its own list of paired hosts names the coordi
 
 `lease --pool` and `release --pool` remove the record again once the host holds no lease or request
 of this Mac. They check the records whose latest placement is at least 5 minutes old, and keep a
-host that doesn't answer within 3 seconds. With `--detach`, `lease` finishes the check before it
+host that doesn't answer within 3 seconds. Unless it fails, `lease` finishes the check before it
 exits. Remove a record yourself with `pool remove --local`, because the host has no record of this
 Mac to forget.
 

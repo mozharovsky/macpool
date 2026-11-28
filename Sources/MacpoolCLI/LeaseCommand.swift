@@ -236,6 +236,15 @@ struct LeaseCommand: AsyncParsableCommand {
             channel.close()
         }
 
+        // A command that exits without an error first lets the check of placed hosts remove its idle
+        // records. Removing records that the loop already removed changes nothing.
+        func waitForSweep(returning status: Int32) async -> Int32 {
+            if let sweep {
+                await IdleHostSweep.forget(sweep.value, in: directory)
+            }
+            return status
+        }
+
         var id: LeaseID?
         var isPlaced = false
         // A host that accepts each connection and closes it again must not extend the wait.
@@ -260,9 +269,9 @@ struct LeaseCommand: AsyncParsableCommand {
                 case nil:
                     continue
                 case .confirmed:
-                    return try finish(pending, of: id, failure: nil)
+                    return try await waitForSweep(returning: finish(pending, of: id, failure: nil))
                 case let .failed(reason):
-                    return try finish(pending, of: id, failure: selection.shown(reason))
+                    return try await waitForSweep(returning: finish(pending, of: id, failure: selection.shown(reason)))
                 }
             }
             switch event {
@@ -309,12 +318,7 @@ struct LeaseCommand: AsyncParsableCommand {
                 Report.line("ready")
                 isReady = true
                 if detach {
-                    // The command exits here, so it waits for the check of placed hosts. Removing
-                    // records that the loop already removed changes nothing.
-                    if let sweep {
-                        await IdleHostSweep.forget(sweep.value, in: directory)
-                    }
-                    return 0
+                    return await waitForSweep(returning: 0)
                 }
                 if !command.isEmpty, running == nil {
                     running = Self.start(command, for: lease, into: sink)
@@ -406,13 +410,13 @@ struct LeaseCommand: AsyncParsableCommand {
                 guard reattaching == nil else {
                     try await Self.release(id, through: selection, in: directory)
                     Report.line("released \(id)")
-                    return status
+                    return await waitForSweep(returning: status)
                 }
                 releasing = Self.release(id, on: channel, exitingWith: status, failing: true, into: sink)
             case let .commandEnded(commandStatus):
                 let status = interruption.map { 128 + $0 } ?? commandStatus
                 guard let id else {
-                    return status
+                    return await waitForSweep(returning: status)
                 }
                 guard reattaching == nil else {
                     do throws(CommandError) {
@@ -422,7 +426,7 @@ struct LeaseCommand: AsyncParsableCommand {
                         // A CI job reads the command's status, and the host ends the lease by itself.
                         Report.warning(error.description)
                     }
-                    return status
+                    return await waitForSweep(returning: status)
                 }
                 releasing = Self.release(id, on: channel, exitingWith: status, failing: false, into: sink)
             }
