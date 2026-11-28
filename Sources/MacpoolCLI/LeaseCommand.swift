@@ -332,7 +332,10 @@ struct LeaseCommand: AsyncParsableCommand {
                         break loop
                     }
                     channel.close()
-                    let deadline = queueDeadline ?? Date().addingTimeInterval(Self.queueReconnectTimeout / .seconds(1))
+                    guard let deadline = Self.queueDeadline(after: queueDeadline, now: Date()) else {
+                        failure = .pool(.connectionClosed)
+                        break loop
+                    }
                     queueDeadline = deadline
                     reattaching = Self.reattach(
                         sending: .lease(terms),
@@ -589,6 +592,20 @@ struct LeaseCommand: AsyncParsableCommand {
                 sink.yield(.reattachFailed(error))
             }
         }
+    }
+
+    /// Chooses the deadline of the reconnects after the connection of a waiting request broke.
+    ///
+    /// - Parameters:
+    ///   - retained: The deadline that the first break set, or `nil` before the first break.
+    ///   - now: The current time.
+    /// - Returns: ``queueReconnectTimeout`` after `now` for the first break, and `retained` until
+    ///   it passes. After that the result is `nil`, and no reconnect starts.
+    static func queueDeadline(after retained: Date?, now: Date) -> Date? {
+        guard let retained else {
+            return now.addingTimeInterval(queueReconnectTimeout / .seconds(1))
+        }
+        return now < retained ? retained : nil
     }
 
     /// Chooses the expiry at which the attempts to attach again end after a reply about the lease.
