@@ -171,6 +171,15 @@ Commit subjects follow `type(scope): summary` with an optional scope. Types are 
 Pull request descriptions follow `.github/PULL_REQUEST_TEMPLATE.md`. They state the change, the
 checks that ran with their results, the checks that did not run, and the known limitations.
 
+Changes land as a stack of pull requests through `gh stack`. Start the stack with `gh stack init`,
+add each later change on top with `gh stack add`, and open the pull requests with
+`gh stack submit` or link existing ones with `gh stack link`. Each branch in the stack builds and
+passes its checks on its own.
+
+A pushed branch is never rewritten, so never force-push. Review fixes arrive as new commits on
+the branch they fix. Merge that branch into each branch above it instead of rebasing.
+`gh stack rebase` and `gh stack sync` rewrite branches, so use them only before the first push.
+
 ## Never do
 
 - Never commit restore images, VM bundles, guest passwords, or anything under `.cache`.
