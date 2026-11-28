@@ -1624,7 +1624,7 @@ public actor PoolDaemon {
         do throws(PoolError) {
             switch request {
             case let .lease(terms):
-                // A client that lost its connection sends its queued request again.
+                // A client that lost its connection before it learned the lease sends its request again.
                 if let actions = ledger.takeOver(terms.requestID, of: owner, by: client, now: configuration.now()) {
                     perform(actions)
                     break

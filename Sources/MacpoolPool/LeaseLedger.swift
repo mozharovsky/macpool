@@ -451,30 +451,37 @@ struct LeaseLedger {
         return schedule(now: now)
     }
 
-    /// Gives an owner's queued request to a new connection.
+    /// Gives an owner's request to a new connection.
     ///
-    /// The request keeps its place, and the new connection hears its position.
+    /// A queued request keeps its place, and the new connection hears its position. If the request
+    /// got a slot before its connection broke, the new connection attaches to the lease and hears
+    /// its stage. The request then starts no second lease.
     ///
     /// - Parameters:
     ///   - requestID: The identifier in the request's terms, or `nil`.
     ///   - owner: Who sent the request.
     ///   - client: The new connection.
     ///   - now: The current time.
-    /// - Returns: The replies that follow, or `nil` when no queued request of the owner has the
-    ///   identifier.
+    /// - Returns: The replies that follow, or `nil` when no queued request and no live lease of
+    ///   the owner has the identifier.
     mutating func takeOver(
         _ requestID: UUID?,
         of owner: LeaseOwner,
         by client: ClientID,
         now: Date,
     ) -> [LedgerAction]? {
-        guard requestID != nil,
-              let index = queue.firstIndex(where: { $0.owner == owner && $0.terms.requestID == requestID }) else {
+        guard requestID != nil else {
             return nil
         }
-        queue[index].client = client
-        queue[index].notifiedPosition = nil
-        return schedule(now: now)
+        if let index = queue.firstIndex(where: { $0.owner == owner && $0.terms.requestID == requestID }) {
+            queue[index].client = client
+            queue[index].notifiedPosition = nil
+            return schedule(now: now)
+        }
+        let granted = leases.values.first {
+            $0.owner == owner && $0.phase != .stopping && $0.terms.requestID == requestID
+        }
+        return granted.flatMap { try? attach($0.id, client: client, owner: owner) }
     }
 
     /// Counts the requests of an owner that wait for a slot.
