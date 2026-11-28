@@ -11,6 +11,12 @@ public enum PoolClient {
     /// heartbeats fit in that time, so one lost heartbeat does not cost the connection.
     public static let heartbeatInterval = Duration.seconds(20)
 
+    /// The reason in ``PoolError/greetingFailed(path:reason:)`` when a host closes the connection
+    /// before its greeting.
+    ///
+    /// A host closes the connection of a Mac whose key it does not accept.
+    public static let keyNotAcceptedReason = "the host closed the connection, so it does not accept this Mac's key"
+
     /// Connects to the daemon that serves a data directory.
     ///
     /// - Parameter directory: The daemon's data directory.
@@ -61,7 +67,7 @@ public enum PoolClient {
         hostKey: KeyFingerprint,
         timeout: Duration = .seconds(10),
         protocols: [String] = [PeerSecurity.protocolName],
-        closedReason: String = "the host closed the connection, so it does not accept this Mac's key",
+        closedReason: String = keyNotAcceptedReason,
         heartbeat: Duration = heartbeatInterval,
     ) async throws(PoolError) -> MessageChannel {
         let channel = try await connect(
@@ -472,6 +478,38 @@ public enum PoolClient {
         return try await firstReply(to: request, on: channel, place: place(of: host), timeout: timeout)
     }
 
+    /// Reports whether a host that a coordinator placed a lease on holds nothing of this Mac.
+    ///
+    /// Such a host admits this Mac only while it holds a lease that the coordinator placed. If the
+    /// host closes the connection before its greeting, it therefore holds no lease of this Mac. If
+    /// it admits this Mac, its status lists this Mac's leases and waiting requests. A lease that
+    /// stops counts as gone.
+    ///
+    /// - Parameters:
+    ///   - host: The host from this Mac's list of paired hosts.
+    ///   - directory: This Mac's data directory, which holds its key.
+    ///   - timeout: The longest wait for the handshake, the greeting, and then the host's reply.
+    /// - Returns: `true` when the host does not accept this Mac's key, or when its status lists no
+    ///   lease and no request of this Mac. `false` when the host cannot be reached in time, fails
+    ///   in another way, or holds a lease or request of this Mac.
+    public static func holdsNothing(
+        on host: TrustedHost,
+        directory: PoolDirectory,
+        timeout: Duration,
+    ) async -> Bool {
+        do throws(PoolError) {
+            guard case let .status(summary) = try await send(.status, to: host, directory: directory, timeout: timeout)
+            else {
+                return false
+            }
+            return summary.queue.isEmpty && summary.leases.allSatisfy { $0.phase == .stopping }
+        } catch let .greetingFailed(_, reason) {
+            return reason == keyNotAcceptedReason
+        } catch {
+            return false
+        }
+    }
+
     /// Connects to a paired host and waits for its greeting.
     ///
     /// The connection sends no heartbeats, because a heartbeat after a connect request would
@@ -502,7 +540,7 @@ public enum PoolClient {
             as: identity,
             timeout: timeout,
             protocols: [PeerSecurity.protocolName],
-            closedReason: "the host closed the connection, so it does not accept this Mac's key",
+            closedReason: keyNotAcceptedReason,
             expected: host.key.rawValue,
         ) { $0 == host.key }
     }

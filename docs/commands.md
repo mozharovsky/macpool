@@ -206,7 +206,9 @@ short key, and its name. The host chose its name and its address. The table esca
 both like a client's name in `host list`.
 
 The list also holds the hosts that a coordinator placed a lease on. In `--json` their records have
-`introduced_by` with the coordinator's key.
+`introduced_by` with the coordinator's key, and `PAIRED` shows the latest placement. `lease --pool`
+and `release --pool` remove such a host once it holds nothing of this Mac. See
+[Coordinating hosts](leases.md#coordinating-hosts).
 
 ## pool add
 

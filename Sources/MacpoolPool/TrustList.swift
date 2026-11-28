@@ -131,6 +131,8 @@ public struct TrustedHost: TrustRecord {
     public var port: UInt16
 
     /// When this Mac paired with the host.
+    ///
+    /// For a host that a coordinator placed a lease on, the time of the latest placement.
     public var pairedAt: Date
 
     /// The fingerprint of the coordinator that placed a lease on the host, or `nil` for a host
@@ -436,6 +438,9 @@ public extension TrustedHost {
     /// key with another address or port, the call replaces them and keeps the record's name and
     /// origin. Commands then reach the host by its short key.
     ///
+    /// The call sets ``pairedAt`` of a placed host's record to now. A host that this Mac paired
+    /// with itself keeps the time of the pairing.
+    ///
     /// - Parameters:
     ///   - placed: The host from ``PoolReply/placed(_:)``.
     ///   - coordinator: The fingerprint of the coordinator that placed the lease.
@@ -455,11 +460,14 @@ public extension TrustedHost {
         }
         var hosts = try TrustList<Self>.load(from: directory)
         if var known = hosts[placed.key] {
-            guard known.address != placed.address || known.port != placed.port else {
+            guard known.address != placed.address || known.port != placed.port || known.introducedBy != nil else {
                 return known
             }
             known.address = placed.address
             known.port = placed.port
+            if known.introducedBy != nil {
+                known.pairedAt = Date()
+            }
             hosts.insert(known)
             try hosts.save(to: directory)
             return known
@@ -475,6 +483,32 @@ public extension TrustedHost {
         hosts.insert(host)
         try hosts.save(to: directory)
         return host
+    }
+
+    /// Removes the records of hosts that a coordinator placed a lease on.
+    ///
+    /// The call removes a record only while the list still holds it unchanged. A new placement on
+    /// the host updates the record, and the call then keeps it. Records of hosts that this Mac
+    /// paired with itself always stay.
+    ///
+    /// - Parameters:
+    ///   - records: The records as the caller read them from the list.
+    ///   - directory: The data directory.
+    /// - Returns: The records that the call removed.
+    /// - Throws: The errors of ``paired(in:)``, or ``PoolError/fileSystem(operation:path:reason:)``
+    ///   when the list cannot be saved.
+    @discardableResult
+    static func forget(_ records: [TrustedHost], in directory: PoolDirectory) throws(PoolError) -> [TrustedHost] {
+        var hosts = try TrustList<Self>.load(from: directory)
+        let removed = records.filter { $0.introducedBy != nil && hosts.holds($0) }
+        guard !removed.isEmpty else {
+            return []
+        }
+        for record in removed {
+            hosts.remove(record.key)
+        }
+        try hosts.save(to: directory)
+        return removed
     }
 
     /// Removes a host from this Mac's list without telling the host.

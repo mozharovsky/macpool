@@ -36,6 +36,9 @@ import System
 /// when a host refuses the request. Give that short key to `--pool` in later commands for the
 /// lease. See ``LeaseFallback``.
 ///
+/// With `--pool` the command also removes the records of placed hosts that hold nothing of this
+/// Mac. See ``IdleHostSweep``.
+///
 /// When the connection to a paired host breaks while the request waits, the command prints
 /// `reconnecting`, connects again for up to 10 minutes, and sends the same request. A coordinator
 /// stores its queue and gives the request back its place. Another host queues the request again.
@@ -215,10 +218,15 @@ struct LeaseCommand: AsyncParsableCommand {
         let (events, sink) = AsyncStream.makeStream(of: LeaseEvent.self)
         var reader = Self.read(channel, into: sink)
         let watch = SignalWatch { sink.yield(.signal($0)) }
+        // The loop removes the records, so the removal cannot undo a placement that it records.
+        let sweep: Task<Void, Never>? = selection.host == nil ? nil : Task {
+            await sink.yield(.idleHosts(IdleHostSweep.idleHosts(in: directory)))
+        }
         var running: Task<Void, Never>?
         var reattaching: Task<Void, Never>?
         defer {
             watch.cancel()
+            sweep?.cancel()
             reader.cancel()
             reattaching?.cancel()
             channel.close()
@@ -350,6 +358,8 @@ struct LeaseCommand: AsyncParsableCommand {
             case let .reattachFailed(error):
                 failure = error
                 break loop
+            case let .idleHosts(hosts):
+                IdleHostSweep.forget(hosts, in: directory)
             case let .signal(number):
                 if let running {
                     // The command ends first, and its end releases the lease.
@@ -644,6 +654,8 @@ private enum LeaseEvent: Sendable {
     case commandEnded(Int32)
     /// The daemon did not confirm a release within ``LeaseCommand/releaseTimeout``.
     case releaseTimedOut
+    /// The sweep found placed hosts that hold nothing of this Mac.
+    case idleHosts([TrustedHost])
 }
 
 /// A release that the command sent on the connection that holds the lease.

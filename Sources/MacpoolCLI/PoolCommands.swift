@@ -3,6 +3,9 @@ import Foundation
 import MacpoolPool
 
 /// Ends a lease, which stops its VM and deletes its clone.
+///
+/// With `--pool` the command then removes the records of placed hosts that hold nothing of this
+/// Mac. See ``IdleHostSweep``.
 struct ReleaseCommand: AsyncParsableCommand {
     /// The subcommand's name and summary.
     static let configuration = CommandConfiguration(
@@ -36,6 +39,10 @@ struct ReleaseCommand: AsyncParsableCommand {
         let id = try LeaseID.parse(lease)
         _ = try await selection.send(.release(id), in: location.directory)
         Report.line("released \(id)")
+        if selection.host != nil {
+            let directory = location.directory
+            await IdleHostSweep.forget(IdleHostSweep.idleHosts(in: directory), in: directory)
+        }
     }
 }
 
