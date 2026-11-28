@@ -248,6 +248,11 @@ struct LeaseCommand: AsyncParsableCommand {
             if case let .reply(reply) = event {
                 expiry = Self.expiry(after: reply, of: id, from: expiry)
             }
+            if case let .idleHosts(hosts) = event {
+                // The check runs once, so its result counts while a release waits too.
+                IdleHostSweep.forget(hosts, in: directory)
+                continue
+            }
             if let pending = releasing, let id {
                 switch pending.outcome(of: event, for: id) {
                 case nil:
@@ -327,7 +332,7 @@ struct LeaseCommand: AsyncParsableCommand {
                 break loop
             case .reply(.released), .reply(.renewed), .reply(.status), .reply(.invitation), .reply(.paired),
                  .reply(.alreadyPaired), .reply(.wrongCode), .reply(.revoked), .reply(.forgotten), .reply(.access),
-                 .reply(.unblocked), .reply(.grant), .releaseTimedOut:
+                 .reply(.unblocked), .reply(.grant), .releaseTimedOut, .idleHosts:
                 break
             case let .disconnected(ended):
                 guard ended === channel, reattaching == nil else {
@@ -375,8 +380,6 @@ struct LeaseCommand: AsyncParsableCommand {
             case let .reattachFailed(error):
                 failure = error
                 break loop
-            case let .idleHosts(hosts):
-                IdleHostSweep.forget(hosts, in: directory)
             case let .signal(number):
                 if let running {
                     // The command ends first, and its end releases the lease.
