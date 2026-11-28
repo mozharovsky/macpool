@@ -196,6 +196,7 @@ struct LeaseCommand: AsyncParsableCommand {
             channel = try await started.connectNext(selecting: &selection, in: directory)
             fallback = started
         }
+        var coordinator = try Self.key(of: selection, in: directory)
         try pool { () throws(PoolError) in try channel.send(PoolRequest.lease(terms)) }
         let (events, sink) = AsyncStream.makeStream(of: LeaseEvent.self)
         var reader = Self.read(channel, into: sink)
@@ -240,12 +241,13 @@ struct LeaseCommand: AsyncParsableCommand {
                     failure = .pool(.malformedMessage(reason: "a placement arrived after the request was placed"))
                     break loop
                 }
-                isPlaced = true
-                let coordinator = try pool { () throws(PoolError) in
-                    try TrustedHost.named(selection.host ?? "", in: directory)
+                guard let coordinator else {
+                    failure = .pool(.malformedMessage(reason: "the daemon on this Mac placed the request"))
+                    break loop
                 }
+                isPlaced = true
                 let host = try pool { () throws(PoolError) in
-                    try TrustedHost.introduce(placed, by: coordinator.key, in: directory)
+                    try TrustedHost.introduce(placed, by: coordinator, in: directory)
                 }
                 Report.line("placed host=\(host.key.shortKey)")
                 reader.cancel()
@@ -288,6 +290,7 @@ struct LeaseCommand: AsyncParsableCommand {
                     channel.close()
                     channel = try await active.connectNext(selecting: &selection, in: directory)
                     fallback = active
+                    coordinator = try Self.key(of: selection, in: directory)
                     try pool { () throws(PoolError) in try channel.send(PoolRequest.lease(terms)) }
                     reader = Self.read(channel, into: sink)
                     continue
@@ -394,6 +397,24 @@ struct LeaseCommand: AsyncParsableCommand {
         // A CI job reads the command's status, and the host ends the lease by itself.
         Report.warning(error.description)
         return pending.status
+    }
+
+    /// Returns the key of the paired host that a selection names.
+    ///
+    /// A placement names its coordinator by this key. The command reads it right after it
+    /// connects, because a name may match another host or no host by the time a placement arrives.
+    ///
+    /// - Parameters:
+    ///   - selection: The selection of the host that the command connected to.
+    ///   - directory: This Mac's data directory.
+    /// - Returns: The key, or `nil` for the daemon on this Mac.
+    /// - Throws: ``CommandError/pool(_:)`` when no paired host or more than one matches.
+    private static func key(of selection: HostSelection, in directory: PoolDirectory) throws(CommandError)
+        -> KeyFingerprint? {
+        guard let host = selection.host else {
+            return nil
+        }
+        return try pool { () throws(PoolError) in try TrustedHost.named(host, in: directory).key }
     }
 
     /// Sends a release on the connection that holds the lease and starts the wait for its reply.
