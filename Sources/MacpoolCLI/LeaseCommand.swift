@@ -221,8 +221,10 @@ struct LeaseCommand: AsyncParsableCommand {
         var reader = Self.read(channel, into: sink)
         let watch = SignalWatch { sink.yield(.signal($0)) }
         // The loop removes the records, so the removal cannot undo a placement that it records.
-        let sweep: Task<Void, Never>? = selection.host == nil ? nil : Task {
-            await sink.yield(.idleHosts(IdleHostSweep.idleHosts(in: directory)))
+        let sweep: Task<[TrustedHost], Never>? = selection.host == nil ? nil : Task {
+            let hosts = await IdleHostSweep.idleHosts(in: directory)
+            sink.yield(.idleHosts(hosts))
+            return hosts
         }
         var running: Task<Void, Never>?
         var reattaching: Task<Void, Never>?
@@ -307,6 +309,11 @@ struct LeaseCommand: AsyncParsableCommand {
                 Report.line("ready")
                 isReady = true
                 if detach {
+                    // The command exits here, so it waits for the check of placed hosts. Removing
+                    // records that the loop already removed changes nothing.
+                    if let sweep {
+                        await IdleHostSweep.forget(sweep.value, in: directory)
+                    }
                     return 0
                 }
                 if !command.isEmpty, running == nil {
