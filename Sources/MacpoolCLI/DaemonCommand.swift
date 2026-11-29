@@ -23,9 +23,9 @@ struct DaemonCommand: AsyncParsableCommand {
 /// The daemon leaves its supervisors and their VMs running when it exits. A daemon that starts
 /// later on the same data directory resumes the leases.
 ///
-/// With `--listen` the daemon also listens for paired Macs. If the address is not on an
-/// interface yet or another process holds the port, the daemon serves its local socket and tries
-/// to listen again every 10 seconds.
+/// With `--listen` the daemon also listens for paired Macs on each address. If an address is not
+/// on an interface yet or another process holds its port, the daemon serves its local socket and
+/// the other addresses. It tries that address again every 10 seconds.
 struct DaemonRunCommand: AsyncParsableCommand {
     /// The subcommand's name and summary.
     static let configuration = CommandConfiguration(

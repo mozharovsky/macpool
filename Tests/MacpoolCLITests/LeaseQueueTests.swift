@@ -56,6 +56,100 @@ struct LeaseQueueTests {
         await hub.stop()
     }
 
+    /// Sends the waiting request to a host that this Mac paired with once the coordinator stays
+    /// away for the whole reconnect time.
+    @Test func fallsBackAfterTheReconnectTime() async throws {
+        let hub = try await PairingDaemon(name: "hub")
+        let client = try hub.clientDirectory()
+        try await hub.pair(client)
+        let hubReporter = try hub.clientDirectory()
+        try await hub.pair(hubReporter, inviting: "--may-host")
+        let hubReports = try await hub.connect(from: hubReporter)
+        defer { hubReports.close() }
+        try hubReports.send(PoolRequest.report(Self.report(available: 0)))
+        #expect(await eventually { await hub.daemon.summary().hosts.count == 1 })
+        // A host without a free slot reports to the second daemon, so it queues the request too.
+        let east = try await PairingDaemon(name: "east")
+        try await east.pair(client)
+        let eastReporter = try east.clientDirectory()
+        try await east.pair(eastReporter, inviting: "--may-host")
+        let eastReports = try await east.connect(from: eastReporter)
+        defer { eastReports.close() }
+        try eastReports.send(PoolRequest.report(Self.report(available: 0)))
+        #expect(await eventually { await east.daemon.summary().hosts.count == 1 })
+
+        let command = try #require(
+            try Macpool.parseAsRoot([
+                "lease", "--data-dir", client.root.path(percentEncoded: false), "--pool", "hub", "--from", "base",
+                "--queue-reconnect-seconds", "2",
+            ]) as? LeaseCommand,
+        )
+        let run = Task { try await command.run() }
+        #expect(await eventually { await hub.daemon.summary().queue.count == 1 })
+        await hub.stop()
+
+        #expect(await eventually { await east.daemon.summary().queue.map(\.source) == ["base"] })
+        run.cancel()
+        _ = await run.result
+        await east.stop()
+    }
+
+    /// Continues a fallback with the hosts that it has not tried when the host that it reached
+    /// stays away too. The coordinator that the command left gets no second turn.
+    @Test func continuesTheFallbackOfAWaitingRequest() async throws {
+        let hub = try await PairingDaemon(name: "hub")
+        let client = try hub.clientDirectory()
+        try await hub.pair(client)
+        let hubReporter = try hub.clientDirectory()
+        try await hub.pair(hubReporter, inviting: "--may-host")
+        var hubReports = try await hub.connect(from: hubReporter)
+        try hubReports.send(PoolRequest.report(Self.report(available: 0)))
+        #expect(await eventually { await hub.daemon.summary().hosts.count == 1 })
+        var queues: [PairingDaemon] = []
+        var reports: [MessageChannel] = []
+        for name in ["east", "west"] {
+            let daemon = try await PairingDaemon(name: name)
+            try await daemon.pair(client)
+            let reporter = try daemon.clientDirectory()
+            try await daemon.pair(reporter, inviting: "--may-host")
+            let channel = try await daemon.connect(from: reporter)
+            try channel.send(PoolRequest.report(Self.report(available: 0)))
+            #expect(await eventually { await daemon.daemon.summary().hosts.count == 1 })
+            queues.append(daemon)
+            reports.append(channel)
+        }
+        let east = queues[0]
+        let west = queues[1]
+
+        let command = try #require(
+            try Macpool.parseAsRoot([
+                "lease", "--data-dir", client.root.path(percentEncoded: false), "--pool", "hub", "--from", "base",
+                "--queue-reconnect-seconds", "2",
+            ]) as? LeaseCommand,
+        )
+        let run = Task { try await command.run() }
+        #expect(await eventually { await hub.daemon.summary().queue.count == 1 })
+        hubReports.close()
+        await hub.stop()
+        #expect(await eventually { await east.daemon.summary().queue.count == 1 })
+        // The coordinator answers again and would queue the request, so only the kept fallback
+        // sends the request past it.
+        try await hub.restart()
+        hubReports = try await hub.connect(from: hubReporter)
+        try hubReports.send(PoolRequest.report(Self.report(available: 0)))
+        #expect(await eventually { await hub.daemon.summary().hosts.count == 1 })
+        reports[0].close()
+        await east.stop()
+
+        #expect(await eventually { await west.daemon.summary().queue.count == 1 })
+        run.cancel()
+        _ = await run.result
+        hubReports.close()
+        reports[1].close()
+        await hub.stop()
+        await west.stop()
+    }
+
     /// Returns a report of a host with one slot and the source `base`.
     ///
     /// - Parameter available: The free slots.

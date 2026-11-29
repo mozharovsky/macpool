@@ -180,8 +180,8 @@ enum LeaseOutput {
 
     /// Formats the pool as tables of leases and images, with one line per queued request.
     ///
-    /// A line about the listener for paired Macs follows the first line when the summary has one.
-    /// When the listener admits only some ranges of addresses, a line that names them comes next.
+    /// A line about each listener for paired Macs follows the first line. When the listeners admit
+    /// only some ranges of addresses, a line that names them comes next.
     /// The hosts that report to the daemon as their coordinator get a table after the images.
     ///
     /// - Parameters:
@@ -193,15 +193,18 @@ enum LeaseOutput {
         var lines = [
             "slots \(pool.slots), leases \(pool.leases.count), queued \(pool.queue.count), images \(pool.images.count)",
         ]
-        if let listener = pool.listener {
-            let place = ListenAddress(address: listener.address, port: listener.port)
-            if let problem = listener.problem {
-                lines.append("not listening for paired Macs on \(place): \(problem)")
-            } else {
-                lines.append("listening for paired Macs on \(place)")
+        if let first = pool.listener {
+            for listener in [first] + pool.otherListeners {
+                let place = HostAddress(address: listener.address, port: listener.port)
+                if let problem = listener.problem {
+                    lines.append("not listening for paired Macs on \(place): \(problem)")
+                } else {
+                    lines.append("listening for paired Macs on \(place)")
+                }
             }
-            if !listener.allowedSources.isEmpty {
-                lines.append("allowing connections only from \(listener.allowedSources.joined(separator: ", "))")
+            // Every listener admits the same ranges.
+            if !first.allowedSources.isEmpty {
+                lines.append("allowing connections only from \(first.allowedSources.joined(separator: ", "))")
             }
         }
         if !pool.leases.isEmpty {
@@ -235,7 +238,7 @@ enum LeaseOutput {
                 let report = host.report
                 return [
                     PeerText.name(host.name, key: host.key),
-                    shown(ListenAddress(address: report.address, port: report.port).description),
+                    shown(report.addresses.map(\.description).joined(separator: ", ")),
                     String(report.available),
                     String(report.slots),
                     String(report.leases),

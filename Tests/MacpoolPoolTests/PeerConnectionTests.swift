@@ -469,10 +469,13 @@ struct PeerConnectionTests {
                 logger: testLogger(),
                 admits: { _ in false },
             )
-            #expect(boundAddresses(port: listener.port) == [address])
+            // Listeners allow reuse, so a listener of another test may hold the same port at
+            // another address.
+            let bound = boundAddresses(port: listener.port)
+            #expect(bound.contains(address) && !bound.contains("0.0.0.0") && !bound.contains("::"))
             listener.close()
             // The next listener may get the same port, so this socket must be gone first.
-            #expect(await eventually { boundAddresses(port: listener.port).isEmpty })
+            #expect(await eventually { !boundAddresses(port: listener.port).contains(address) })
         }
         // If the listener skipped the parser, `127.1` would still bind only to the loopback address.
         await #expect(throws: PoolError.connection(
@@ -486,6 +489,86 @@ struct PeerConnectionTests {
                 logger: testLogger(),
                 admits: { _ in false },
             )
+        }
+    }
+
+    /// Listens on each address with its own port while another address cannot listen. Reports
+    /// the addresses that listen, and opens an invitation for the port of the address it names.
+    @Test func listensOnEveryAddress() async throws {
+        let fixture = try PoolFixture()
+        var settings = loopbackSettings()
+        // RFC 5737 reserves 192.0.2.0/24 for documentation, so no interface has this address.
+        settings.otherAddresses = [HostAddress(address: "::1", port: 0), HostAddress(address: "192.0.2.1", port: 0)]
+        let daemon = try await fixture.start(peers: settings)
+        let port = try await listeningPort(of: daemon)
+        #expect(await eventually {
+            let others = await daemon.summary().otherListeners
+            return others.count == 2 && others[0].problem == nil && others[1].problem != nil
+        })
+        let summary = await daemon.summary()
+        #expect(summary.listener == ListenerSummary(address: "127.0.0.1", port: port, problem: nil))
+        let other = try #require(summary.otherListeners.first)
+        #expect(other.address == "::1")
+        // Listeners allow reuse, so the listener at 127.0.0.1 may receive the same free port.
+        let bound = boundAddresses(port: other.port)
+        #expect(bound.contains("::1") && !bound.contains("::"))
+        #expect(summary.otherListeners.last?.address == "192.0.2.1")
+        let report = try #require(await daemon.hostReport())
+        #expect(report.addresses == [
+            HostAddress(address: "127.0.0.1", port: port),
+            HostAddress(address: "::1", port: other.port),
+        ])
+
+        let local = try await PoolClient.connect(to: fixture.directory)
+        // The longer form of ::1 names the same listener.
+        try local.send(PoolRequest.invite(address: "0:0:0:0:0:0:0:1", priorityCeiling: 0, mayHost: false))
+        guard case let .invitation(code, _) = try await next(local) else {
+            Issue.record("the daemon opened no invitation")
+            return
+        }
+        #expect(code.address == "0:0:0:0:0:0:0:1")
+        #expect(code.port == other.port)
+        let root = try ShortDirectory()
+        let client = PoolDirectory(root: root.url.appending(path: "pool", directoryHint: .isDirectory))
+        _ = try await PoolClient.pair(using: code, name: "mini", directory: client)
+        #expect(try TrustedHost.paired(in: client).map(\.port) == [other.port])
+        local.close()
+
+        let missing = try await PoolClient.connect(to: fixture.directory)
+        try missing.send(PoolRequest.invite(address: "192.0.2.1", priorityCeiling: 0, mayHost: false))
+        guard case let .failure(message) = try await next(missing) else {
+            Issue.record("the daemon opened an invitation on an address where it does not listen")
+            return
+        }
+        #expect(message.contains("the host does not listen for paired Macs on 192.0.2.1:0: "))
+        missing.close()
+        await daemon.shutdown()
+    }
+
+    /// Listens on one port at two addresses, and refuses a second listener at the same address and
+    /// port.
+    @Test func sharesAPortBetweenAddresses() async throws {
+        let host = try makeIdentity()
+        let first = try await PeerListener(
+            identity: host,
+            settings: PeerSettings(address: "127.0.0.1", port: 0),
+            logger: testLogger(),
+            admits: { _ in false },
+        )
+        defer { first.close() }
+        let settings = PeerSettings(address: "127.0.0.1", port: first.port)
+        let second = try await PeerListener(
+            identity: host,
+            settings: settings,
+            endpoint: HostAddress(address: "::1", port: first.port),
+            logger: testLogger(),
+            admits: { _ in false },
+        )
+        defer { second.close() }
+        // A listener of another test may hold the same port at a third address.
+        #expect(Set(boundAddresses(port: first.port)).isSuperset(of: ["127.0.0.1", "::1"]))
+        await #expect(throws: PoolError.self) {
+            _ = try await PeerListener(identity: host, settings: settings, logger: testLogger(), admits: { _ in false })
         }
     }
 
@@ -654,20 +737,20 @@ struct PeerConnectionTests {
     }
 
     /// Counts an IPv4 address alone and an IPv4-mapped address as its IPv4 address. Counts an
-    /// address in the listener's /64 alone and another IPv6 address by its /64. Counts every
+    /// address in a listener's /64 alone and another IPv6 address by its /64. Counts every
     /// link-local address of an interface as one source.
     @Test func findsHandshakeSources() throws {
         let listener = NWEndpoint.Host("2001:db8:1:2::10")
         let source = { (address: String) in
-            HandshakeSource(.hostPort(host: NWEndpoint.Host(address), port: 7373), listener: listener)
+            HandshakeSource(.hostPort(host: NWEndpoint.Host(address), port: 7373), listeners: [listener])
         }
         let ipv4 = try HandshakeSource.ipv4(#require(IPv4Address("192.0.2.20")))
         #expect(source("192.0.2.20") == ipv4)
         // Network parses the text of a mapped address as IPv4, so the test builds the IPv6 form.
         let mapped = try #require(IPv6Address("::ffff:192.0.2.20"))
-        #expect(HandshakeSource(.hostPort(host: .ipv6(mapped), port: 7373), listener: listener) == ipv4)
+        #expect(HandshakeSource(.hostPort(host: .ipv6(mapped), port: 7373), listeners: [listener]) == ipv4)
         let withInterface = try #require(IPv4Address("192.0.2.20%lo0"))
-        #expect(HandshakeSource(.hostPort(host: .ipv4(withInterface), port: 7373), listener: listener) == ipv4)
+        #expect(HandshakeSource(.hostPort(host: .ipv4(withInterface), port: 7373), listeners: [listener]) == ipv4)
         #expect(try source("2001:db8:1:2::20") == .ipv6(#require(IPv6Address("2001:db8:1:2::20"))))
         #expect(try source("2001:db8:1:2::21") == .ipv6(#require(IPv6Address("2001:db8:1:2::21"))))
         let outside = try HandshakeSource.ipv6Network(#require(IPv6Address("2001:db8:1:3::")))
@@ -680,10 +763,22 @@ struct PeerConnectionTests {
         #expect(source("fe80::1%lo0") == .linkLocal(interface: "lo0"))
         #expect(source("fe80::2%lo0") == .linkLocal(interface: "lo0"))
         // An IPv4 listener has no /64 of its own.
-        let fromIPv4 = HandshakeSource(.hostPort(host: "2001:db8:1:2::20", port: 1), listener: "192.0.2.10")
+        let fromIPv4 = HandshakeSource(.hostPort(host: "2001:db8:1:2::20", port: 1), listeners: ["192.0.2.10"])
         #expect(try fromIPv4 == .ipv6Network(#require(IPv6Address("2001:db8:1:2::"))))
-        #expect(HandshakeSource(.hostPort(host: .name("example.local", nil), port: 1), listener: listener) == nil)
-        #expect(HandshakeSource(.unix(path: "/tmp/peer.sock"), listener: listener) == nil)
+        #expect(HandshakeSource(.hostPort(host: .name("example.local", nil), port: 1), listeners: [listener]) == nil)
+        #expect(HandshakeSource(.unix(path: "/tmp/peer.sock"), listeners: [listener]) == nil)
+    }
+
+    /// Finds the same source of an IPv6 address whichever listener of a daemon accepts it. One
+    /// address then can't hold more places by connecting to another listener.
+    @Test func findsOneHandshakeSourceForSeveralListeners() throws {
+        let neighbor = NWEndpoint.hostPort(host: "2001:db8:1:2::20", port: 7373)
+        let alone = try HandshakeSource.ipv6(#require(IPv6Address("2001:db8:1:2::20")))
+        #expect(HandshakeSource(neighbor, listeners: ["192.0.2.10", "2001:db8:1:2::10"]) == alone)
+        #expect(HandshakeSource(neighbor, listeners: ["2001:db8:1:2::10", "2001:db8:9:9::10"]) == alone)
+        let stranger = NWEndpoint.hostPort(host: "2001:db8:1:3::20", port: 7373)
+        let network = try HandshakeSource.ipv6Network(#require(IPv6Address("2001:db8:1:3::")))
+        #expect(HandshakeSource(stranger, listeners: ["192.0.2.10", "2001:db8:1:2::10"]) == network)
     }
 
     /// Gives the daemon's listener the limits that the documentation states.

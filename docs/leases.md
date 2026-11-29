@@ -17,7 +17,7 @@ next daemon picks them up.
 | --- | --- | --- |
 | `--slots N` | 2 | How many VMs run at once, 1 or 2. `run` and `install` take it. |
 | `--data-dir DIR` | `~/Library/Application Support/macpool` | Where the daemon keeps its state, clones, sockets, and logs. |
-| `--listen ADDRESS[:PORT]` | off | Listens for paired Macs. See [Listening for other Macs](#listening-for-other-macs). |
+| `--listen ADDRESS[:PORT]` | off | Listens for paired Macs. Repeat it for more addresses. See [Listening for other Macs](#listening-for-other-macs). |
 | `--host-name NAME` | this Mac's name | The name that a Mac sees for this host when it pairs. Needs `--listen`. |
 | `--offer NAME=BUNDLE` | none | A stopped source that paired Macs may lease by its name. Repeat it for more sources. Needs `--listen`. |
 | `--allow-from CIDR` | every address | A range of addresses that may connect, such as `100.64.0.0/10`. Repeat it for more ranges. Needs `--listen`. |
@@ -33,7 +33,7 @@ that belongs to another user or that other users can write to.
 
 ## Listening for other Macs
 
-With `--listen`, the daemon also accepts paired Macs over TLS on one numeric address of this Mac,
+With `--listen`, the daemon also accepts paired Macs over TLS on a numeric address of this Mac,
 such as `192.0.2.20` or `[2001:db8::20]:7480`. The default port is 7373. A host name, `0.0.0.0`,
 and `::` don't work, because the daemon would then listen on every interface. Other Macs connect
 only to this address, so pick one that they reach, such as a LAN or Tailscale address. A loopback
@@ -61,6 +61,20 @@ $macpool daemon install --listen 192.0.2.20 --offer base="$PWD/.cache/vms/base" 
 
 `list` then also prints `allowing connections only from 192.0.2.0/24`, and `list --json` has the
 ranges under `listener.allowed_sources`.
+
+Repeat `--listen` to listen on several addresses. The daemon admits the same `--allow-from` ranges
+on every address. When it can't listen on one address, it keeps the others and tries that one again
+every 10 seconds. A VM on this Mac reaches the daemon only at the address of its NAT gateway,
+usually `192.168.64.1`. That address exists only while a VM runs. To serve a client in such a VM,
+add the gateway address and the VMs' range.
+
+```sh
+$macpool daemon install --listen 192.0.2.20 --listen 192.168.64.1 \
+  --offer base="$PWD/.cache/vms/base" --allow-from 192.0.2.0/24 --allow-from 192.168.64.0/24
+```
+
+`list` then prints a line for each address. `list --json` has the first address under `listener`
+and the others under `other_listeners`.
 
 A paired Mac leases only the sources that `--offer` names, by their names. It can't share a
 directory of this Mac with its guest.
@@ -126,6 +140,9 @@ On the host, start the daemon with `--listen` and `--offer`, as in
 ```sh
 $macpool host invite
 ```
+
+For a client in a VM on this Mac, add `--address 192.168.64.1`, so that the code names the gateway
+address.
 
 On the client, pair within 10 minutes. Copy the code to the client's clipboard over a channel that
 you trust, because anyone with the code can pair while it works.
@@ -226,10 +243,14 @@ placed host=5cqb-u2vs-6fla-ylrd
 lease_id=0a1b2c3d
 ```
 
-`lease` records the host in this Mac's list of paired hosts and then leases from the host itself.
-Give the host's short key to `--pool` in `ssh`, `renew`, and `release` for that lease. The host
-admits the Mac because it trusts its coordinator. It serves the Mac only for leases that the
-coordinator placed, and only while its own list of paired hosts names the coordinator.
+`lease` connects to the host, records it in this Mac's list of paired hosts, and leases from the
+host itself. If the host listens on several addresses, `lease` tries them in the order of the host's
+`--listen` options and records the first where the host answers. If the placement names the address
+that `lease` recorded for the host before, that address goes first. Give the host's short key to
+`--pool` in `ssh`, `renew`, and `release` for that lease. If a host that this Mac paired with has
+the same name, the name in `--pool` means that host instead. The host admits the Mac because it
+trusts its coordinator. It serves the Mac only for leases that the coordinator placed, and only
+while its own list of paired hosts names the coordinator.
 
 `lease --pool` and `release --pool` remove the record again once the host holds no lease or request
 of this Mac. They check the records whose latest placement is at least 5 minutes old, and keep a
@@ -248,9 +269,11 @@ request. The request keeps its place when `lease` returns within 60 seconds afte
 noticed the break or started.
 
 If `lease` can't reach the coordinator, it tries the hosts that this Mac paired with itself, in the
-order of `pool list`. It skips the hosts that a coordinator placed a lease on, because they serve
-only leases that their coordinator placed. When a host refuses the request, for example because it
-doesn't offer the source, `lease` tries the next one.
+order of `pool list`. It does the same when the coordinator stays away for the 10 minutes while
+the request waits. If a host that took the request this way stays away too, `lease` moves on to
+the hosts that it hasn't tried. It skips the hosts that a coordinator placed a lease on, because
+they serve only leases that their coordinator placed. When a host refuses the request, for example
+because it doesn't offer the source, `lease` tries the next one.
 
 ```text
 Warning: The host hub cannot be reached: the connection on 192.0.2.10:7373 failed: ...

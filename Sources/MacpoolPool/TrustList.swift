@@ -451,6 +451,10 @@ public extension TrustedHost {
     /// A host's short key or full fingerprint names it first. Only text that names no key
     /// matches names, because two hosts may choose the same name.
     ///
+    /// A host that this Mac paired with comes before the hosts with the same name that a
+    /// coordinator placed a lease on. A placed host chose its name without this Mac, so the name
+    /// keeps meaning the host that this Mac paired with.
+    ///
     /// - Parameters:
     ///   - text: The host's name, short key, or full fingerprint.
     ///   - directory: The data directory.
@@ -460,7 +464,9 @@ public extension TrustedHost {
     static func named(_ text: String, in directory: PoolDirectory) throws(PoolError) -> TrustedHost {
         let hosts = try paired(in: directory)
         let byKey = hosts.filter { $0.key.isNamed(by: text) }
-        let matches = byKey.isEmpty ? hosts.filter { $0.name == text } : byKey
+        let byName = hosts.filter { $0.name == text }
+        let direct = byName.filter { $0.introducedBy == nil }
+        let matches = !byKey.isEmpty ? byKey : direct.isEmpty ? byName : direct
         guard matches.count < 2 else {
             throw .invalidRequest(reason: "\(matches.count) paired hosts have the name \(text). Give the host's "
                 + "short key from macpool pool list")
@@ -495,9 +501,7 @@ public extension TrustedHost {
         by coordinator: KeyFingerprint,
         in directory: PoolDirectory,
     ) throws(PoolError) -> TrustedHost {
-        guard PairedMac.isValidName(placed.name), PairingCode.isValidAddress(placed.address), placed.port > 0 else {
-            throw .invalidRequest(reason: "the coordinator sent a host without a valid name, address, and port")
-        }
+        let host = try TrustedHost(placed: placed, introducedBy: coordinator)
         return try TrustList<Self>.update(in: directory) { hosts throws(PoolError) in
             if var known = hosts[placed.key] {
                 guard known.address != placed.address || known.port != placed.port || known.introducedBy != nil
@@ -512,17 +516,33 @@ public extension TrustedHost {
                 hosts.insert(known)
                 return known
             }
-            let host = TrustedHost(
-                key: placed.key,
-                name: placed.name,
-                address: placed.address,
-                port: placed.port,
-                pairedAt: Date(),
-                introducedBy: coordinator,
-            )
             hosts.insert(host)
             return host
         }
+    }
+
+    /// Creates the record of a host that a coordinator placed a lease on, without saving it.
+    ///
+    /// A command connects with the record to try an address before ``introduce(_:by:in:)`` saves
+    /// the address.
+    ///
+    /// - Parameters:
+    ///   - placed: The host from ``PoolReply/placed(_:)``.
+    ///   - coordinator: The fingerprint of the coordinator that placed the lease.
+    /// - Throws: ``PoolError/invalidRequest(reason:)`` when the host's name or address is not
+    ///   valid.
+    init(placed: PlacedHost, introducedBy coordinator: KeyFingerprint) throws(PoolError) {
+        guard PairedMac.isValidName(placed.name), PairingCode.isValidAddress(placed.address), placed.port > 0 else {
+            throw .invalidRequest(reason: "the coordinator sent a host without a valid name, address, and port")
+        }
+        self.init(
+            key: placed.key,
+            name: placed.name,
+            address: placed.address,
+            port: placed.port,
+            pairedAt: Date(),
+            introducedBy: coordinator,
+        )
     }
 
     /// Removes the records of hosts that a coordinator placed a lease on.

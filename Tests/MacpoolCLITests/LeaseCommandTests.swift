@@ -32,10 +32,13 @@ struct LeaseCommandTests {
     /// reconnect after it passes.
     @Test func keepsTheQueueDeadlineOfTheFirstBreak() {
         let start = Date(timeIntervalSince1970: 1_700_000_000)
-        let deadline = LeaseCommand.queueDeadline(after: nil, now: start)
+        let timeout = LeaseCommand.queueReconnectTimeout
+        let deadline = LeaseCommand.queueDeadline(after: nil, now: start, timeout: timeout)
         #expect(deadline == start.addingTimeInterval(600))
-        #expect(LeaseCommand.queueDeadline(after: deadline, now: start.addingTimeInterval(599)) == deadline)
-        #expect(LeaseCommand.queueDeadline(after: deadline, now: start.addingTimeInterval(600)) == nil)
+        let before = LeaseCommand.queueDeadline(after: deadline, now: start.addingTimeInterval(599), timeout: timeout)
+        #expect(before == deadline)
+        let after = LeaseCommand.queueDeadline(after: deadline, now: start.addingTimeInterval(600), timeout: timeout)
+        #expect(after == nil)
     }
 
     /// Tries for a minute when the daemon runs on this Mac or the paired host reported no expiry,
@@ -457,7 +460,7 @@ private final class ReattachClock: Sendable {
 
 /// A TCP listener on the loopback interface that accepts connections and never answers, like a
 /// host that stopped responding during the TLS handshake.
-private final class SilentListener: Sendable {
+final class SilentListener: Sendable {
     /// The listener's port.
     let port: UInt16
 
@@ -495,6 +498,27 @@ private final class SilentListener: Sendable {
         self.listener = listener
         self.accepted = accepted
         port = try #require(ready ? listener.port?.rawValue : nil, "the listener did not start")
+    }
+
+    /// Waits for the next connection that the listener accepts.
+    ///
+    /// - Parameter timeout: The longest wait.
+    /// - Returns: The open connection, or `nil` when none arrives in time.
+    func nextConnection(within timeout: Duration) async -> MessageChannel? {
+        let accepted = accepted
+        return await withTaskGroup(of: MessageChannel?.self) { group in
+            group.addTask {
+                var iterator = accepted.makeAsyncIterator()
+                return await iterator.next()
+            }
+            group.addTask {
+                try? await Task.sleep(for: timeout)
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
     }
 
     /// Stops the listener.

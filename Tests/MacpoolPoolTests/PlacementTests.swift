@@ -100,9 +100,11 @@ struct PlacementTests {
             return grant
         }
 
-        /// The host's place as the client receives it.
+        /// The host's place as the client receives it, with every address of the host's report.
         var placed: PlacedHost {
-            PlacedHost(name: "mini", key: hostKey, address: "192.0.2.10", port: 7373)
+            PlacedHost(name: "mini", key: hostKey, address: "192.0.2.10", port: 7373, otherAddresses: [
+                HostAddress(address: "192.168.64.1", port: 7480),
+            ])
         }
 
         /// Closes the connections and stops the daemon.
@@ -113,7 +115,7 @@ struct PlacementTests {
         }
     }
 
-    /// Returns a report of a host with two slots and the source `base`.
+    /// Returns a report of a host with two addresses, two slots, and the source `base`.
     ///
     /// - Parameter available: The free slots.
     /// - Returns: The report.
@@ -121,6 +123,7 @@ struct PlacementTests {
         HostReport(
             address: "192.0.2.10",
             port: 7373,
+            otherAddresses: [HostAddress(address: "192.168.64.1", port: 7480)],
             slots: 2,
             leases: 2 - available,
             queued: 0,

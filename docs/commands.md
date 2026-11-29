@@ -140,7 +140,7 @@ pairs. The daemon on this Mac must listen for paired Macs. See
 | Option | Default | What it does |
 | --- | --- | --- |
 | `--data-dir DIR` | `~/Library/Application Support/macpool` | The data directory of the daemon. |
-| `--address ADDRESS` | the address that the daemon listens on | The address in the code, such as a DNS name of this Mac. It must lead to the address that the daemon listens on. |
+| `--address ADDRESS` | the first address that the daemon listens on | The address in the code, such as a DNS name of this Mac. It must lead to an address that the daemon listens on. If it is one of those addresses, the code names that address's port. |
 | `--priority-ceiling N` | `0` | The highest priority that the Mac may ask for when it leases. |
 | `--may-host` | off | Lets the Mac report to this Mac as a host. See [Coordinating hosts](leases.md#coordinating-hosts). |
 
@@ -279,8 +279,9 @@ alias of its own, because every clone has its own host key. `macpool ssh` logs i
 the lease pins and needs none of these options.
 
 The command exits with status 0 when the stream ends normally. A short key in `--pool` names its
-host even when other hosts have that text as their name. If no short key matches and two paired
-hosts have the name, the command fails and asks for the short key.
+host even when other hosts have that text as their name. If no short key matches, a host that this
+Mac paired with comes before the hosts of that name that a coordinator placed a lease on. If two
+hosts are still left, the command fails and asks for the short key.
 
 The daemon ends the stream when the lease stops being ready, when the host revokes this Mac or no
 longer accepts it, and when the daemon stops. Over the local socket such an end looks normal to
