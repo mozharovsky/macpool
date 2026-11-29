@@ -197,6 +197,10 @@ final class PeerListener: Sendable {
         let parameters = try PeerSecurity.parameters(identity: identity, isServer: true, admits: admits)
         let port = NWEndpoint.Port(rawValue: endpoint.port) ?? .any
         parameters.requiredLocalEndpoint = .hostPort(host: host, port: port)
+        // Without reuse, Network refuses a port that a listener at another address holds, so two
+        // addresses could not share the default port. The system still refuses a second listener
+        // at the same address and port.
+        parameters.allowLocalEndpointReuse = true
         let listener: NWListener
         do {
             listener = try NWListener(using: parameters)

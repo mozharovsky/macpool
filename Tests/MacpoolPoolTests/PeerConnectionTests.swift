@@ -539,6 +539,32 @@ struct PeerConnectionTests {
         await daemon.shutdown()
     }
 
+    /// Listens on one port at two addresses, and refuses a second listener at the same address and
+    /// port.
+    @Test func sharesAPortBetweenAddresses() async throws {
+        let host = try makeIdentity()
+        let first = try await PeerListener(
+            identity: host,
+            settings: PeerSettings(address: "127.0.0.1", port: 0),
+            logger: testLogger(),
+            admits: { _ in false },
+        )
+        defer { first.close() }
+        let settings = PeerSettings(address: "127.0.0.1", port: first.port)
+        let second = try await PeerListener(
+            identity: host,
+            settings: settings,
+            endpoint: HostAddress(address: "::1", port: first.port),
+            logger: testLogger(),
+            admits: { _ in false },
+        )
+        defer { second.close() }
+        #expect(Set(boundAddresses(port: first.port)) == ["127.0.0.1", "::1"])
+        await #expect(throws: PoolError.self) {
+            _ = try await PeerListener(identity: host, settings: settings, logger: testLogger(), admits: { _ in false })
+        }
+    }
+
     /// Accepts numeric addresses and normalizes IPv6 addresses. Rejects host names, unspecified
     /// addresses, IPv6 zones, and IPv4 addresses that differ from their canonical dotted form.
     @Test func readsListenerAddresses() {
