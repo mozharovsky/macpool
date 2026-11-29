@@ -89,6 +89,7 @@ struct DaemonCommandTests {
         let invalid: [[String]] = [
             manyAddresses,
             ["--listen", "192.0.2.20", "--listen", "192.0.2.20:7480"],
+            ["--listen", "[::1]", "--listen", "[0:0:0:0:0:0:0:1]:7480"],
             ["--listen", "192.0.2.20", "--coordinator", "hub"] + tooMany,
             ["--offer", "base=/vms/base"],
             ["--host-name", "lab"],

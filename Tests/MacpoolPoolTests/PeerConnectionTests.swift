@@ -515,12 +515,13 @@ struct PeerConnectionTests {
         ])
 
         let local = try await PoolClient.connect(to: fixture.directory)
-        try local.send(PoolRequest.invite(address: "::1", priorityCeiling: 0, mayHost: false))
+        // The longer form of ::1 names the same listener.
+        try local.send(PoolRequest.invite(address: "0:0:0:0:0:0:0:1", priorityCeiling: 0, mayHost: false))
         guard case let .invitation(code, _) = try await next(local) else {
             Issue.record("the daemon opened no invitation")
             return
         }
-        #expect(code.address == "::1")
+        #expect(code.address == "0:0:0:0:0:0:0:1")
         #expect(code.port == other.port)
         let root = try ShortDirectory()
         let client = PoolDirectory(root: root.url.appending(path: "pool", directoryHint: .isDirectory))
@@ -730,20 +731,20 @@ struct PeerConnectionTests {
     }
 
     /// Counts an IPv4 address alone and an IPv4-mapped address as its IPv4 address. Counts an
-    /// address in the listener's /64 alone and another IPv6 address by its /64. Counts every
+    /// address in a listener's /64 alone and another IPv6 address by its /64. Counts every
     /// link-local address of an interface as one source.
     @Test func findsHandshakeSources() throws {
         let listener = NWEndpoint.Host("2001:db8:1:2::10")
         let source = { (address: String) in
-            HandshakeSource(.hostPort(host: NWEndpoint.Host(address), port: 7373), listener: listener)
+            HandshakeSource(.hostPort(host: NWEndpoint.Host(address), port: 7373), listeners: [listener])
         }
         let ipv4 = try HandshakeSource.ipv4(#require(IPv4Address("192.0.2.20")))
         #expect(source("192.0.2.20") == ipv4)
         // Network parses the text of a mapped address as IPv4, so the test builds the IPv6 form.
         let mapped = try #require(IPv6Address("::ffff:192.0.2.20"))
-        #expect(HandshakeSource(.hostPort(host: .ipv6(mapped), port: 7373), listener: listener) == ipv4)
+        #expect(HandshakeSource(.hostPort(host: .ipv6(mapped), port: 7373), listeners: [listener]) == ipv4)
         let withInterface = try #require(IPv4Address("192.0.2.20%lo0"))
-        #expect(HandshakeSource(.hostPort(host: .ipv4(withInterface), port: 7373), listener: listener) == ipv4)
+        #expect(HandshakeSource(.hostPort(host: .ipv4(withInterface), port: 7373), listeners: [listener]) == ipv4)
         #expect(try source("2001:db8:1:2::20") == .ipv6(#require(IPv6Address("2001:db8:1:2::20"))))
         #expect(try source("2001:db8:1:2::21") == .ipv6(#require(IPv6Address("2001:db8:1:2::21"))))
         let outside = try HandshakeSource.ipv6Network(#require(IPv6Address("2001:db8:1:3::")))
@@ -756,10 +757,22 @@ struct PeerConnectionTests {
         #expect(source("fe80::1%lo0") == .linkLocal(interface: "lo0"))
         #expect(source("fe80::2%lo0") == .linkLocal(interface: "lo0"))
         // An IPv4 listener has no /64 of its own.
-        let fromIPv4 = HandshakeSource(.hostPort(host: "2001:db8:1:2::20", port: 1), listener: "192.0.2.10")
+        let fromIPv4 = HandshakeSource(.hostPort(host: "2001:db8:1:2::20", port: 1), listeners: ["192.0.2.10"])
         #expect(try fromIPv4 == .ipv6Network(#require(IPv6Address("2001:db8:1:2::"))))
-        #expect(HandshakeSource(.hostPort(host: .name("example.local", nil), port: 1), listener: listener) == nil)
-        #expect(HandshakeSource(.unix(path: "/tmp/peer.sock"), listener: listener) == nil)
+        #expect(HandshakeSource(.hostPort(host: .name("example.local", nil), port: 1), listeners: [listener]) == nil)
+        #expect(HandshakeSource(.unix(path: "/tmp/peer.sock"), listeners: [listener]) == nil)
+    }
+
+    /// Finds the same source of an IPv6 address whichever listener of a daemon accepts it. One
+    /// address then can't hold more places by connecting to another listener.
+    @Test func findsOneHandshakeSourceForSeveralListeners() throws {
+        let neighbor = NWEndpoint.hostPort(host: "2001:db8:1:2::20", port: 7373)
+        let alone = try HandshakeSource.ipv6(#require(IPv6Address("2001:db8:1:2::20")))
+        #expect(HandshakeSource(neighbor, listeners: ["192.0.2.10", "2001:db8:1:2::10"]) == alone)
+        #expect(HandshakeSource(neighbor, listeners: ["2001:db8:1:2::10", "2001:db8:9:9::10"]) == alone)
+        let stranger = NWEndpoint.hostPort(host: "2001:db8:1:3::20", port: 7373)
+        let network = try HandshakeSource.ipv6Network(#require(IPv6Address("2001:db8:1:3::")))
+        #expect(HandshakeSource(stranger, listeners: ["192.0.2.10", "2001:db8:1:2::10"]) == network)
     }
 
     /// Gives the daemon's listener the limits that the documentation states.

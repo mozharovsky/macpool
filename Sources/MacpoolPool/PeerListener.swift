@@ -87,6 +87,25 @@ public struct PeerSettings: Sendable {
     public static func isValidAddress(_ address: String) -> Bool {
         PeerListener.listeningHost(for: address) != nil
     }
+
+    /// Reports whether two texts name the same address.
+    ///
+    /// Addresses that ``isValidAddress(_:)`` accepts compare by their bytes. For example, `::1` and
+    /// `0:0:0:0:0:0:0:1` match. Any other text, such as a host name, matches only the same text.
+    ///
+    /// - Returns: Whether the texts name the same address.
+    public static func isSameAddress(_ first: String, _ second: String) -> Bool {
+        switch (PeerListener.listeningHost(for: first), PeerListener.listeningHost(for: second)) {
+        case let (.ipv4(one)?, .ipv4(other)?):
+            one.rawValue == other.rawValue
+        case let (.ipv6(one)?, .ipv6(other)?):
+            one.rawValue == other.rawValue
+        case (nil, nil):
+            first == second
+        default:
+            false
+        }
+    }
 }
 
 /// A TCP listener that admits only Macs whose key the daemon trusts.
@@ -211,6 +230,7 @@ final class PeerListener: Sendable {
         let places = shared ?? HandshakeCount(limit: handshakeLimit, sourceLimit: sourceHandshakeLimit)
         let rate = LockedPeerLogRate(now: now)
         let allowed = settings.allowedSources
+        let neighbors = [host] + settings.addresses.compactMap { Self.listeningHost(for: $0.address) }
         listener.newConnectionHandler = { connection in
             guard Self.allows(connection.endpoint, from: allowed) else {
                 let level = rate.level(of: .outsideAllowedSources, full: .warning)
@@ -220,7 +240,7 @@ final class PeerListener: Sendable {
                 connection.cancel()
                 return
             }
-            guard let source = HandshakeSource(connection.endpoint, listener: host) else {
+            guard let source = HandshakeSource(connection.endpoint, listeners: neighbors) else {
                 connection.cancel()
                 return
             }

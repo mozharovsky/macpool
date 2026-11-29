@@ -84,8 +84,8 @@ struct ListenOptions: ParsableArguments {
         else {
             throw ValidationError("--host-name, --offer, --allow-from, and --coordinator need --listen.")
         }
-        var listened: Set<String> = []
-        for address in addresses where !listened.insert(address.address).inserted {
+        for (index, address) in addresses.enumerated()
+            where addresses[..<index].contains(where: { PeerSettings.isSameAddress($0.address, address.address) }) {
             throw ValidationError("--listen names the address \(address.address) twice.")
         }
         // A coordinator refuses a report with more addresses.

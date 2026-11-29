@@ -1168,7 +1168,9 @@ public actor PoolDaemon {
         }
         // A code for one of the listeners' addresses takes that listener's port. Another address,
         // such as a DNS name of this Mac, takes the port of the first listener.
-        let index = address.flatMap { text in peers.addresses.firstIndex { $0.address == text } } ?? 0
+        let index = address.flatMap { text in
+            peers.addresses.firstIndex { PeerSettings.isSameAddress($0.address, text) }
+        } ?? 0
         guard let listener = peerListeners[index] else {
             let place = peers.otherAddresses.isEmpty ? "" : " on \(peers.addresses[index])"
             throw .invalidRequest(reason: "the host does not listen for paired Macs\(place)"
