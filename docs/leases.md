@@ -244,13 +244,13 @@ lease_id=0a1b2c3d
 ```
 
 `lease` connects to the host, records it in this Mac's list of paired hosts, and leases from the
-host itself. If the host listens on several addresses, `lease` tries them in the order of the
-host's `--listen` options and records the first where the host answers. An address that it
-recorded for the host before goes first. Give the host's short key to `--pool` in `ssh`, `renew`, and `release` for that
-lease. If a host that this Mac paired with has the same name, the name in `--pool` means that host
-instead. The host admits the Mac because it trusts its coordinator. It serves the Mac only for
-leases that the coordinator placed, and only while its own list of paired hosts names the
-coordinator.
+host itself. If the host listens on several addresses, `lease` tries them in the order of the host's
+`--listen` options and records the first where the host answers. If the placement names the address
+that `lease` recorded for the host before, that address goes first. Give the host's short key to
+`--pool` in `ssh`, `renew`, and `release` for that lease. If a host that this Mac paired with has
+the same name, the name in `--pool` means that host instead. The host admits the Mac because it
+trusts its coordinator. It serves the Mac only for leases that the coordinator placed, and only
+while its own list of paired hosts names the coordinator.
 
 `lease --pool` and `release --pool` remove the record again once the host holds no lease or request
 of this Mac. They check the records whose latest placement is at least 5 minutes old, and keep a
