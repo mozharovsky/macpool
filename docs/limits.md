@@ -33,11 +33,13 @@ with an iOS simulator runtime doesn't fit on a 64 GB disk.
 - The daemon runs in the login session of the user who installed it. Its VMs don't start before
   that user logs in.
 - When a lease ends, its VM stops by force. The guest gets no clean shutdown.
-- Requests that wait in the queue aren't stored. When the daemon stops, their `lease` commands exit
-  with an error.
+- Requests that wait in a daemon's own queue aren't stored. When the daemon stops, `lease` on that
+  Mac exits with an error. `lease --pool` sends its request again after the host starts, and the
+  request joins the queue anew.
 - `logs/daemon.log` grows without rotation.
-- A coordinator keeps its queue and the hosts' reports in memory. When it stops, the `lease`
-  commands that wait in its queue exit with an error, and the hosts report again after it starts.
+- A coordinator keeps the hosts' reports in memory, and the hosts report again after it starts.
+  It stores its queue. A request keeps its place only if `lease` returns within 60 seconds after
+  the coordinator starts again, and `lease` stops trying 10 minutes after the first break.
 - One Mac may have at most 8 requests in a coordinator's queue. A host's report counts for
   placement for 30 seconds.
 - Paired Macs must run the same macpool build. Builds share protocol version 1 but may differ in

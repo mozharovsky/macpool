@@ -131,7 +131,15 @@ public struct TrustedHost: TrustRecord {
     public var port: UInt16
 
     /// When this Mac paired with the host.
+    ///
+    /// For a host that a coordinator placed a lease on, the time of the latest placement.
     public var pairedAt: Date
+
+    /// The fingerprint of the coordinator that placed a lease on the host, or `nil` for a host
+    /// that this Mac paired with.
+    ///
+    /// The field only marks a record, so it needs no new format version of the list.
+    public var introducedBy: KeyFingerprint?
 
     /// The JSON keys of a record.
     private enum CodingKeys: String, CodingKey {
@@ -145,6 +153,8 @@ public struct TrustedHost: TrustRecord {
         case port
         /// The time of the pairing.
         case pairedAt = "paired_at"
+        /// The coordinator that placed a lease on the host.
+        case introducedBy = "introduced_by"
     }
 }
 
@@ -299,6 +309,47 @@ struct TrustList<Record: TrustRecord>: Sendable, Equatable {
         try PrivateFile.replace(at: file, contents: data, name: Record.listName)
     }
 
+    /// Loads the list, changes it, and saves it while this process holds the list's lock.
+    ///
+    /// Several processes change the list of paired hosts. For example, `macpool lease` removes
+    /// placed hosts while `macpool pool add` adds a host. The lock keeps one process's save from
+    /// dropping another process's change. The call saves the list only when `change` changed it.
+    ///
+    /// - Parameters:
+    ///   - directory: The data directory.
+    ///   - change: The change, which runs while the call holds the lock.
+    /// - Returns: The result of `change`.
+    /// - Throws: The errors of ``PoolDirectory/prepareTrustDirectory()``, ``load(from:)``,
+    ///   `change`, and ``save(to:)``, or ``PoolError/fileSystem(operation:path:reason:)`` when the
+    ///   lock file cannot be opened or locked.
+    static func update<Value>(
+        in directory: PoolDirectory,
+        _ change: (inout TrustList) throws(PoolError) -> Value,
+    ) throws(PoolError) -> Value {
+        try directory.prepareTrustDirectory()
+        let lock = directory.trustDirectory.appending(path: Record.fileName + ".lock")
+        let descriptor = open(lock.path(percentEncoded: false), O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else {
+            throw .systemCall("opening the lock of \(Record.listName)", lock)
+        }
+        defer {
+            flock(descriptor, LOCK_UN)
+            close(descriptor)
+        }
+        while flock(descriptor, LOCK_EX) != 0 {
+            guard errno == EINTR else {
+                throw .systemCall("locking \(Record.listName)", lock)
+            }
+        }
+        let loaded = try load(from: directory)
+        var list = loaded
+        let value = try change(&list)
+        if list != loaded {
+            try list.save(to: directory)
+        }
+        return value
+    }
+
     /// Reports whether the list holds a record as a save of that record would store it.
     ///
     /// A save keeps dates in whole seconds. The comparison therefore encodes and decodes `record`
@@ -424,42 +475,76 @@ public extension TrustedHost {
     /// Records a host that a coordinator placed a lease on, unless the list already names its key.
     ///
     /// The coordinator vouches for the host's key, so this Mac connects to the host as to a host it
-    /// paired with. If the list names the key with another address or port, the call replaces
-    /// them and keeps the record's name. Commands then reach the host by its short key.
+    /// paired with. A new record keeps the coordinator in ``introducedBy``. If the list names the
+    /// key with another address or port, the call replaces them and keeps the record's name and
+    /// origin. Commands then reach the host by its short key.
+    ///
+    /// The call sets ``pairedAt`` of a placed host's record to now. A host that this Mac paired
+    /// with itself keeps the time of the pairing.
     ///
     /// - Parameters:
     ///   - placed: The host from ``PoolReply/placed(_:)``.
+    ///   - coordinator: The fingerprint of the coordinator that placed the lease.
     ///   - directory: The data directory.
     /// - Returns: The host's record in the list.
     /// - Throws: ``PoolError/invalidRequest(reason:)`` when the host's name or address is not
-    ///   valid, the errors of ``paired(in:)``, or ``PoolError/fileSystem(operation:path:reason:)``
-    ///   when the list cannot be saved.
+    ///   valid, or the errors of `TrustList.update(in:_:)`.
     @discardableResult
-    static func introduce(_ placed: PlacedHost, in directory: PoolDirectory) throws(PoolError) -> TrustedHost {
+    static func introduce(
+        _ placed: PlacedHost,
+        by coordinator: KeyFingerprint,
+        in directory: PoolDirectory,
+    ) throws(PoolError) -> TrustedHost {
         guard PairedMac.isValidName(placed.name), PairingCode.isValidAddress(placed.address), placed.port > 0 else {
             throw .invalidRequest(reason: "the coordinator sent a host without a valid name, address, and port")
         }
-        var hosts = try TrustList<Self>.load(from: directory)
-        if var known = hosts[placed.key] {
-            guard known.address != placed.address || known.port != placed.port else {
+        return try TrustList<Self>.update(in: directory) { hosts throws(PoolError) in
+            if var known = hosts[placed.key] {
+                guard known.address != placed.address || known.port != placed.port || known.introducedBy != nil
+                else {
+                    return known
+                }
+                known.address = placed.address
+                known.port = placed.port
+                if known.introducedBy != nil {
+                    known.pairedAt = Date()
+                }
+                hosts.insert(known)
                 return known
             }
-            known.address = placed.address
-            known.port = placed.port
-            hosts.insert(known)
-            try hosts.save(to: directory)
-            return known
+            let host = TrustedHost(
+                key: placed.key,
+                name: placed.name,
+                address: placed.address,
+                port: placed.port,
+                pairedAt: Date(),
+                introducedBy: coordinator,
+            )
+            hosts.insert(host)
+            return host
         }
-        let host = TrustedHost(
-            key: placed.key,
-            name: placed.name,
-            address: placed.address,
-            port: placed.port,
-            pairedAt: Date(),
-        )
-        hosts.insert(host)
-        try hosts.save(to: directory)
-        return host
+    }
+
+    /// Removes the records of hosts that a coordinator placed a lease on.
+    ///
+    /// The call removes a record only while the list still holds it unchanged. A new placement on
+    /// the host updates the record, and the call then keeps it. Records of hosts that this Mac
+    /// paired with itself always stay.
+    ///
+    /// - Parameters:
+    ///   - records: The records as the caller read them from the list.
+    ///   - directory: The data directory.
+    /// - Returns: The records that the call removed.
+    /// - Throws: The errors of `TrustList.update(in:_:)`.
+    @discardableResult
+    static func forget(_ records: [TrustedHost], in directory: PoolDirectory) throws(PoolError) -> [TrustedHost] {
+        try TrustList<Self>.update(in: directory) { hosts throws(PoolError) in
+            let removed = records.filter { $0.introducedBy != nil && hosts.holds($0) }
+            for record in removed {
+                hosts.remove(record.key)
+            }
+            return removed
+        }
     }
 
     /// Removes a host from this Mac's list without telling the host.
@@ -471,14 +556,10 @@ public extension TrustedHost {
     /// - Parameters:
     ///   - key: The fingerprint of the host's key.
     ///   - directory: The data directory.
-    /// - Throws: The errors of ``paired(in:)``, or ``PoolError/fileSystem(operation:path:reason:)``
-    ///   when the list cannot be saved.
+    /// - Throws: The errors of `TrustList.update(in:_:)`.
     static func remove(_ key: KeyFingerprint, from directory: PoolDirectory) throws(PoolError) {
-        var hosts = try TrustList<Self>.load(from: directory)
-        guard hosts[key] != nil else {
-            return
+        try TrustList<Self>.update(in: directory) { hosts throws(PoolError) in
+            hosts.remove(key)
         }
-        hosts.remove(key)
-        try hosts.save(to: directory)
     }
 }

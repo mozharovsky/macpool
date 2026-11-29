@@ -86,29 +86,120 @@ struct TrustListTests {
         }
     }
 
-    /// Records the host that a coordinator placed a lease on, and changes only the address and port
-    /// of a host that the list already names.
+    /// Records the host that a coordinator placed a lease on with the coordinator, and changes
+    /// only the address and port of a host that the list already names.
     @Test func recordsAPlacedHost() throws {
         let root = try ShortDirectory()
         let directory = PoolDirectory(root: root.url.appending(path: "pool", directoryHint: .isDirectory))
         let key = randomKey()
+        let coordinator = randomKey()
         let placed = PlacedHost(name: "mini", key: key, address: "192.0.2.10", port: 7373)
-        let host = try TrustedHost.introduce(placed, in: directory)
+        let host = try TrustedHost.introduce(placed, by: coordinator, in: directory)
         #expect(host.name == "mini")
+        #expect(host.introducedBy == coordinator)
         #expect(try TrustedHost.paired(in: directory).map(\.key) == [key])
-        #expect(try TrustedHost.named(key.shortKey, in: directory).address == "192.0.2.10")
+        #expect(try TrustedHost.named(key.shortKey, in: directory).introducedBy == coordinator)
 
         var moved = placed
         moved.name = "renamed"
         moved.address = "192.0.2.11"
-        try TrustedHost.introduce(moved, in: directory)
+        try TrustedHost.introduce(moved, by: randomKey(), in: directory)
         let record = try #require(try TrustedHost.paired(in: directory).first)
         #expect(record.name == "mini")
         #expect(record.address == "192.0.2.11")
+        #expect(record.introducedBy == coordinator)
         #expect(try TrustedHost.paired(in: directory).count == 1)
 
         moved.address = "example host"
-        #expect(throws: PoolError.self) { try TrustedHost.introduce(moved, in: directory) }
+        #expect(throws: PoolError.self) { try TrustedHost.introduce(moved, by: coordinator, in: directory) }
+    }
+
+    /// Keeps a host that this Mac paired with as paired when a coordinator places a lease on it.
+    @Test func keepsAPairedHostWhenACoordinatorPlacesALease() throws {
+        let root = try ShortDirectory()
+        let directory = PoolDirectory(root: root.url.appending(path: "pool", directoryHint: .isDirectory))
+        let key = randomKey()
+        var hosts = TrustList<TrustedHost>()
+        hosts.insert(TrustedHost(key: key, name: "lab", address: "192.0.2.10", port: 7373, pairedAt: Date()))
+        try hosts.save(to: directory)
+        let placed = PlacedHost(name: "mini", key: key, address: "192.0.2.10", port: 7373)
+        #expect(try TrustedHost.introduce(placed, by: randomKey(), in: directory).introducedBy == nil)
+        let text = try String(contentsOf: TrustList<TrustedHost>.file(in: directory), encoding: .utf8)
+        #expect(!text.contains("introduced_by"))
+    }
+
+    /// Moves the time of a placed host's record to the latest placement, and keeps the time of a
+    /// pairing.
+    @Test func refreshesAPlacedHostOnEachPlacement() throws {
+        let root = try ShortDirectory()
+        let directory = PoolDirectory(root: root.url.appending(path: "pool", directoryHint: .isDirectory))
+        let long = Date(timeIntervalSince1970: 1_700_000_000)
+        var placedRecord = TrustedHost(
+            key: randomKey(),
+            name: "mini",
+            address: "192.0.2.10",
+            port: 7373,
+            pairedAt: long,
+        )
+        placedRecord.introducedBy = randomKey()
+        let paired = TrustedHost(key: randomKey(), name: "lab", address: "192.0.2.11", port: 7373, pairedAt: long)
+        var hosts = TrustList<TrustedHost>()
+        hosts.insert(placedRecord)
+        hosts.insert(paired)
+        try hosts.save(to: directory)
+
+        let coordinator = randomKey()
+        for record in [placedRecord, paired] {
+            let placed = PlacedHost(name: record.name, key: record.key, address: record.address, port: record.port)
+            try TrustedHost.introduce(placed, by: coordinator, in: directory)
+        }
+        let records = try TrustedHost.paired(in: directory)
+        #expect(records.map { $0.pairedAt > long } == [true, false])
+    }
+
+    /// Removes placed hosts that the list still holds unchanged, and keeps paired hosts and
+    /// records that a placement changed.
+    @Test func forgetsUnchangedPlacedHosts() throws {
+        let root = try ShortDirectory()
+        let directory = PoolDirectory(root: root.url.appending(path: "pool", directoryHint: .isDirectory))
+        let long = Date(timeIntervalSince1970: 1_700_000_000)
+        let coordinator = randomKey()
+        var idle = TrustedHost(key: randomKey(), name: "idle", address: "192.0.2.10", port: 7373, pairedAt: long)
+        idle.introducedBy = coordinator
+        var busy = TrustedHost(key: randomKey(), name: "busy", address: "192.0.2.11", port: 7373, pairedAt: long)
+        busy.introducedBy = coordinator
+        let paired = TrustedHost(key: randomKey(), name: "lab", address: "192.0.2.12", port: 7373, pairedAt: long)
+        var hosts = TrustList<TrustedHost>()
+        for record in [idle, busy, paired] {
+            hosts.insert(record)
+        }
+        try hosts.save(to: directory)
+        let placed = PlacedHost(name: busy.name, key: busy.key, address: busy.address, port: busy.port)
+        try TrustedHost.introduce(placed, by: coordinator, in: directory)
+
+        #expect(try TrustedHost.forget([idle, busy, paired], in: directory) == [idle])
+        #expect(try TrustedHost.paired(in: directory).map(\.name) == ["busy", "lab"])
+        #expect(try TrustedHost.forget([idle], in: directory).isEmpty)
+    }
+
+    /// Keeps the change of an update that waits for the lock while another update runs.
+    @Test func keepsAChangeThatWaitsForTheLock() throws {
+        let root = try ShortDirectory()
+        let directory = PoolDirectory(root: root.url.appending(path: "pool", directoryHint: .isDirectory))
+        let first = TrustedHost(key: randomKey(), name: "first", address: "192.0.2.10", port: 7373, pairedAt: Date())
+        let other = TrustedHost(key: randomKey(), name: "other", address: "192.0.2.11", port: 7373, pairedAt: Date())
+        let finished = DispatchSemaphore(value: 0)
+        try TrustList<TrustedHost>.update(in: directory) { hosts throws(PoolError) in
+            DispatchQueue.global().async {
+                _ = try? TrustList<TrustedHost>.update(in: directory) { $0.insert(other) }
+                finished.signal()
+            }
+            // Without the lock, the other update saves its record meanwhile, and this save drops it.
+            Thread.sleep(forTimeInterval: 0.3)
+            hosts.insert(first)
+        }
+        #expect(finished.wait(timeout: .now() + 10) == .success)
+        #expect(try TrustedHost.paired(in: directory).map(\.name) == ["first", "other"])
     }
 
     /// Removes one host and leaves the list alone for a key that it does not hold.

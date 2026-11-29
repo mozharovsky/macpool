@@ -170,7 +170,7 @@ public struct HostGrant: Codable, Sendable, Equatable {
 /// The host that accepted a lease that a coordinator placed, as the coordinator's client sees it.
 ///
 /// The client connects to ``address`` and ``port`` and requires the host to present ``key``.
-/// ``TrustedHost/introduce(_:in:)`` records the host in the client's list of paired hosts.
+/// ``TrustedHost/introduce(_:by:in:)`` records the host in the client's list of paired hosts.
 public struct PlacedHost: Codable, Sendable, Equatable {
     /// The name that the host gave for itself when it paired with the coordinator.
     public var name: String

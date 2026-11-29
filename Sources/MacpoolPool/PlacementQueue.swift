@@ -7,16 +7,37 @@ import Foundation
 /// request without an open grant and prefers the host with the most available slots.
 ///
 /// A host that declines a request, or does not answer before the grant's deadline, gets the
-/// request again only after its next report. The coordinator removes a Mac's requests when the
-/// Mac's connection closes.
+/// request again only after its next report.
+///
+/// When a Mac's connection closes, a request with a ``LeaseTerms/requestID`` stays in its place
+/// for ``awayLimit``, and the queue sends it no grant meanwhile. If the Mac sends the same request
+/// again, ``takeOver(_:from:by:)`` gives it to the new connection. The coordinator stores these
+/// requests, and after a restart they wait in the same way. The queue removes a request without
+/// an identifier when its connection closes.
 struct PlacementQueue {
     /// The most requests that one Mac may have in the queue.
     static let maximumRequestsPerMac = 8
 
+    /// How long a request waits for its Mac after the Mac's connection closed or the coordinator
+    /// started, on a clock that stops while the coordinator sleeps.
+    ///
+    /// `macpool lease` pauses at most 15 seconds between its attempts to connect again, so it
+    /// returns well within the limit once the coordinator answers.
+    static let awayLimit = Duration.seconds(60)
+
+    /// Whether the Mac that sent a request is connected.
+    enum Presence: Equatable {
+        /// The connection that receives the answer.
+        case connected(ClientID)
+
+        /// The awake time at which the Mac's connection closed or the coordinator started.
+        case away(since: SuspendingClock.Instant)
+    }
+
     /// A lease request that waits for a host.
     struct Request: Equatable {
-        /// The connection that sent the request and receives the answer.
-        let client: ClientID
+        /// The connection that receives the answer, or whether the Mac is away.
+        var presence: Presence
 
         /// The fingerprint of the requesting Mac's key.
         let key: KeyFingerprint
@@ -35,6 +56,60 @@ struct PlacementQueue {
 
         /// The grant that waits for a host's answer.
         var grant: OpenGrant?
+
+        /// The connection that receives the answer, or `nil` while the Mac is away.
+        var client: ClientID? {
+            guard case let .connected(client) = presence else {
+                return nil
+            }
+            return client
+        }
+
+        /// Creates a request that a connection sent.
+        ///
+        /// - Parameters:
+        ///   - client: The connection that sent the request.
+        ///   - key: The fingerprint of the requesting Mac's key.
+        ///   - name: The Mac's name in the coordinator's list of paired clients.
+        ///   - terms: The requested terms, with the source's offered name.
+        ///   - since: When the request joined the queue.
+        init(client: ClientID, key: KeyFingerprint, name: String, terms: LeaseTerms, since: Date) {
+            self.init(presence: .connected(client), key: key, name: name, terms: terms, since: since)
+        }
+
+        /// Creates a request.
+        ///
+        /// - Parameters:
+        ///   - presence: The connection that receives the answer, or since when the Mac is away.
+        ///   - key: The fingerprint of the requesting Mac's key.
+        ///   - name: The Mac's name in the coordinator's list of paired clients.
+        ///   - terms: The requested terms, with the source's offered name.
+        ///   - since: When the request joined the queue.
+        init(presence: Presence, key: KeyFingerprint, name: String, terms: LeaseTerms, since: Date) {
+            self.presence = presence
+            self.key = key
+            self.name = name
+            self.terms = terms
+            self.since = since
+        }
+    }
+
+    /// A request as the coordinator stores it.
+    ///
+    /// The record leaves out the connection and the grant, because neither outlives the
+    /// coordinator's process.
+    struct StoredRequest: Codable, Sendable, Equatable {
+        /// The fingerprint of the requesting Mac's key.
+        let key: KeyFingerprint
+
+        /// The Mac's name in the coordinator's list of paired clients.
+        let name: String
+
+        /// The requested terms, with the source's offered name and a ``LeaseTerms/requestID``.
+        let terms: LeaseTerms
+
+        /// When the request joined the queue.
+        let since: Date
     }
 
     /// A grant that waits for a host's answer.
@@ -88,6 +163,30 @@ struct PlacementQueue {
     /// The ticket of the next grant.
     private var nextTicket: UInt64 = 1
 
+    /// The requests that the coordinator stores, in queue order.
+    ///
+    /// Only requests with a ``LeaseTerms/requestID`` are stored, because only those can return to
+    /// their Mac.
+    var stored: [StoredRequest] {
+        requests.filter { $0.terms.requestID != nil }.map {
+            StoredRequest(key: $0.key, name: $0.name, terms: $0.terms, since: $0.since)
+        }
+    }
+
+    /// Creates an empty queue.
+    init() {}
+
+    /// Creates a queue from stored requests, whose Macs are away until they send them again.
+    ///
+    /// - Parameters:
+    ///   - stored: The stored requests in queue order.
+    ///   - awake: The current awake time, from which ``awayLimit`` counts.
+    init(restoring stored: [StoredRequest], at awake: SuspendingClock.Instant) {
+        requests = stored.map {
+            Request(presence: .away(since: awake), key: $0.key, name: $0.name, terms: $0.terms, since: $0.since)
+        }
+    }
+
     /// Adds a request behind the requests of the same or a higher priority.
     ///
     /// - Parameter request: The request.
@@ -105,6 +204,34 @@ struct PlacementQueue {
     /// - Returns: The place, starting at 1, or `nil` when no such request waits without a grant.
     func waitingPosition(of client: ClientID) -> Int? {
         requests.firstIndex { $0.client == client && $0.grant == nil }.map { $0 + 1 }
+    }
+
+    /// Reports whether a Mac's request with an identifier waits in the queue.
+    ///
+    /// - Parameters:
+    ///   - key: The fingerprint of the Mac's key.
+    ///   - requestID: The request's identifier, or `nil`.
+    /// - Returns: Whether such a request waits. A request without an identifier never matches.
+    func holds(_ requestID: UUID?, of key: KeyFingerprint) -> Bool {
+        requestID != nil && requests.contains { $0.key == key && $0.terms.requestID == requestID }
+    }
+
+    /// Gives a Mac's waiting request to a new connection.
+    ///
+    /// An open grant stays open, and the answer then goes to the new connection.
+    ///
+    /// - Parameters:
+    ///   - requestID: The request's identifier, or `nil`.
+    ///   - key: The fingerprint of the Mac's key.
+    ///   - client: The new connection.
+    /// - Returns: Whether the queue held the request.
+    mutating func takeOver(_ requestID: UUID?, from key: KeyFingerprint, by client: ClientID) -> Bool {
+        guard requestID != nil,
+              let index = requests.firstIndex(where: { $0.key == key && $0.terms.requestID == requestID }) else {
+            return false
+        }
+        requests[index].presence = .connected(client)
+        return true
     }
 
     /// Counts the waiting requests of a Mac.
@@ -133,7 +260,7 @@ struct PlacementQueue {
         var index = requests.startIndex
         while index < requests.endIndex {
             let request = requests[index]
-            guard request.grant == nil, let chosen = choose(for: request, among: hosts) else {
+            guard request.grant == nil, request.client != nil, let chosen = choose(for: request, among: hosts) else {
                 index += 1
                 continue
             }
@@ -217,11 +344,37 @@ struct PlacementQueue {
         return withdrawn
     }
 
-    /// Removes the requests of a connection that closed.
+    /// Handles the end of a connection.
     ///
-    /// - Parameter client: The connection.
-    mutating func remove(client: ClientID) {
-        requests.removeAll { $0.client == client }
+    /// The connection's requests with an identifier stay in their places and lose their open
+    /// grants. A host that accepts such a grant later gets no answer to its acceptance, as when
+    /// the grant expired. The other requests of the connection leave the queue.
+    ///
+    /// - Parameters:
+    ///   - client: The connection that closed.
+    ///   - awake: The current awake time, from which ``awayLimit`` counts.
+    mutating func disconnect(_ client: ClientID, at awake: SuspendingClock.Instant) {
+        requests.removeAll { $0.client == client && $0.terms.requestID == nil }
+        for index in requests.indices where requests[index].client == client {
+            requests[index].presence = .away(since: awake)
+            requests[index].grant = nil
+        }
+    }
+
+    /// Removes the requests whose Macs stayed away for ``awayLimit``.
+    ///
+    /// - Parameter awake: The current awake time.
+    /// - Returns: The removed requests.
+    mutating func removeAbandoned(at awake: SuspendingClock.Instant) -> [Request] {
+        var abandoned: [Request] = []
+        requests.removeAll { request in
+            guard case let .away(since) = request.presence, since.duration(to: awake) >= Self.awayLimit else {
+                return false
+            }
+            abandoned.append(request)
+            return true
+        }
+        return abandoned
     }
 
     /// Returns the index of the candidate that takes a request.

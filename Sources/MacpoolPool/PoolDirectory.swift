@@ -13,7 +13,8 @@ public import MacpoolVM
 /// - `leases` holds one cloned bundle per lease, named after the lease.
 /// - `logs` holds the supervisors' output and, under launchd, the daemon's.
 /// - `trust` holds this Mac's key for connections between Macs and the lists of paired Macs. Only
-///   the owner can enter it, and backups skip it.
+///   the owner can enter it, and backups skip it. A list's `.lock` file carries the `flock` that
+///   commands hold while they change the list.
 /// - `images` holds stopped bundles that serve as images, one directory per image. `list` shows
 ///   them.
 ///

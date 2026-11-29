@@ -205,6 +205,11 @@ Each row shows when this Mac paired, the host's address and port from the pairin
 short key, and its name. The host chose its name and its address. The table escapes and isolates
 both like a client's name in `host list`.
 
+The list also holds the hosts that a coordinator placed a lease on. In `--json` their records have
+`introduced_by` with the coordinator's key, and `PAIRED` shows the latest placement. `lease --pool`
+and `release --pool` remove such a host once it holds nothing of this Mac. See
+[Coordinating hosts](leases.md#coordinating-hosts).
+
 ## pool add
 
 `macpool pool add CODE` pairs this Mac with the host that printed the code with `host invite`.

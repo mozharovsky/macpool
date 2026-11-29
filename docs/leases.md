@@ -229,15 +229,34 @@ lease_id=0a1b2c3d
 `lease` records the host in this Mac's list of paired hosts and then leases from the host itself.
 Give the host's short key to `--pool` in `ssh`, `renew`, and `release` for that lease. The host
 admits the Mac because it trusts its coordinator. It serves the Mac only for leases that the
-coordinator placed, and only while its own list of paired hosts names the coordinator. The host's
-record stays in this Mac's list. Remove it with `pool remove --local`, because the host has no
-record of this Mac to forget.
+coordinator placed, and only while its own list of paired hosts names the coordinator.
+
+`lease --pool` and `release --pool` remove the record again once the host holds no lease or request
+of this Mac. They check the records whose latest placement is at least 5 minutes old, and keep a
+host that doesn't answer within 3 seconds. Unless it fails, `lease` finishes the check before it
+exits. Remove a record yourself with `pool remove --local`, because the host has no record of this
+Mac to forget.
 
 When no host has a free slot, the request waits in the coordinator's queue and `lease` prints
 `queued position=N`. `list --pool` on the coordinator shows the waiting requests after its own. If
 a host declines a request or doesn't answer within 5 seconds, it gets the request again only after
-its next report. If the coordinator is down, lease from a host directly with `--pool HOST`. That
-works only for a host that this Mac paired with itself.
+its next report.
+
+The coordinator stores its queue. If the connection breaks or the coordinator restarts, `lease`
+prints `reconnecting`, connects again until 10 minutes after the first break, and sends the same
+request. The request keeps its place when `lease` returns within 60 seconds after the coordinator
+noticed the break or started.
+
+If `lease` can't reach the coordinator, it tries the hosts that this Mac paired with itself, in the
+order of `pool list`. It skips the hosts that a coordinator placed a lease on, because they serve
+only leases that their coordinator placed. When a host refuses the request, for example because it
+doesn't offer the source, `lease` tries the next one.
+
+```text
+Warning: The host hub cannot be reached: the connection on 192.0.2.10:7373 failed: ...
+fallback host=5cqb-u2vs-6fla-ylrd
+lease_id=0a1b2c3d
+```
 
 ## Restarts
 

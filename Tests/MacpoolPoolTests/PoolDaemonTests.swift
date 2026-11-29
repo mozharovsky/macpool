@@ -379,6 +379,28 @@ struct PoolDaemonTests {
         await daemon.shutdown()
     }
 
+    /// Answers a paired client that sends its request again with the lease that the request
+    /// already got, and starts no second lease.
+    @Test func returnsTheLeaseOfAResentRequest() async throws {
+        let pool = try PoolFixture()
+        let daemon = try await pool.start(offeredSources: ["base": pool.source])
+        let alice = try LeaseLedgerTests.paired("a")
+        let terms = LeaseTerms(source: "base", timeToLive: 60, detached: true, requestID: UUID())
+        let first = try await pool.pairedClient(of: daemon, owner: alice)
+        try first.send(PoolRequest.lease(terms))
+        _ = try await next(first)
+        let lease = try #require(await next(first).lease)
+        #expect(lease.phase == .ready)
+
+        let second = try await pool.pairedClient(of: daemon, owner: alice)
+        try second.send(PoolRequest.lease(terms))
+        #expect(try await next(second) == .ready(lease))
+        #expect(await daemon.summary().leases.map(\.id) == [lease.id])
+        try second.send(PoolRequest.release(lease.id))
+        #expect(try await next(second) == .ended(lease.id, reason: "released by a client"))
+        await daemon.shutdown()
+    }
+
     /// Keeps two paired clients from seeing or changing each other's leases.
     @Test func separatesPairedClients() async throws {
         let pool = try PoolFixture()

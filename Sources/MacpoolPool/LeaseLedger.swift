@@ -230,6 +230,9 @@ extension LeaseRecord {
 ///
 /// Version 2 stores each lease's owner. A version 1 file predates paired clients, so its leases
 /// belong to the local user.
+///
+/// A coordinator also stores the requests that wait for a host. A file without them loads with
+/// an empty queue, and a build that predates them ignores them.
 struct PoolState: Codable, Sendable, Equatable {
     /// The state file's format version.
     static let currentVersion = 2
@@ -243,8 +246,44 @@ struct PoolState: Codable, Sendable, Equatable {
     /// The leases that hold a slot, ordered by identifier.
     var leases: [LeaseRecord]
 
+    /// The requests in the coordinator's queue, in queue order.
+    var placements: [PlacementQueue.StoredRequest] = []
+
+    /// The JSON keys of the state.
+    private enum CodingKeys: String, CodingKey {
+        /// The format version.
+        case version
+        /// The leases.
+        case leases
+        /// The coordinator's queue.
+        case placements
+    }
+
     /// An empty state in the current format.
     static let empty = PoolState(version: currentVersion, leases: [])
+
+    /// Creates a state.
+    ///
+    /// - Parameters:
+    ///   - version: The format version.
+    ///   - leases: The leases that hold a slot, ordered by identifier.
+    ///   - placements: The requests in the coordinator's queue, in queue order.
+    init(version: Int, leases: [LeaseRecord], placements: [PlacementQueue.StoredRequest] = []) {
+        self.version = version
+        self.leases = leases
+        self.placements = placements
+    }
+
+    /// Decodes a state whose file may predate the coordinator's queue.
+    ///
+    /// - Parameter decoder: The decoder to read from.
+    /// - Throws: `DecodingError` when a field is missing or malformed.
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        version = try container.decode(Int.self, forKey: .version)
+        leases = try container.decode([LeaseRecord].self, forKey: .leases)
+        placements = try container.decodeIfPresent([PlacementQueue.StoredRequest].self, forKey: .placements) ?? []
+    }
 }
 
 /// A request that waits for a slot.
@@ -253,7 +292,10 @@ struct QueuedRequest: Sendable, Equatable {
     let ticket: UInt64
 
     /// The client that waits.
-    let client: ClientID
+    ///
+    /// A connection of the same owner takes the request over when it sends the same
+    /// ``LeaseTerms/requestID``.
+    var client: ClientID
 
     /// Who requested the lease.
     let owner: LeaseOwner
@@ -407,6 +449,39 @@ struct LeaseLedger {
         let index = queue.firstIndex { $0.terms.priority < terms.priority } ?? queue.endIndex
         queue.insert(request, at: index)
         return schedule(now: now)
+    }
+
+    /// Gives an owner's request to a new connection.
+    ///
+    /// A queued request keeps its place, and the new connection hears its position. If the request
+    /// got a slot before its connection broke, the new connection attaches to the lease and hears
+    /// its stage. The request then starts no second lease.
+    ///
+    /// - Parameters:
+    ///   - requestID: The identifier in the request's terms, or `nil`.
+    ///   - owner: Who sent the request.
+    ///   - client: The new connection.
+    ///   - now: The current time.
+    /// - Returns: The replies that follow, or `nil` when no queued request and no live lease of
+    ///   the owner has the identifier.
+    mutating func takeOver(
+        _ requestID: UUID?,
+        of owner: LeaseOwner,
+        by client: ClientID,
+        now: Date,
+    ) -> [LedgerAction]? {
+        guard requestID != nil else {
+            return nil
+        }
+        if let index = queue.firstIndex(where: { $0.owner == owner && $0.terms.requestID == requestID }) {
+            queue[index].client = client
+            queue[index].notifiedPosition = nil
+            return schedule(now: now)
+        }
+        let granted = leases.values.first {
+            $0.owner == owner && $0.phase != .stopping && $0.terms.requestID == requestID
+        }
+        return granted.flatMap { try? attach($0.id, client: client, owner: owner) }
     }
 
     /// Counts the requests of an owner that wait for a slot.

@@ -62,10 +62,31 @@ struct PlacementTests {
 
         /// Requests a lease of `base` from the client.
         ///
-        /// - Parameter priority: The request's priority.
+        /// - Parameters:
+        ///   - priority: The request's priority.
+        ///   - requestID: The identifier that names the request when the client sends it again.
         /// - Throws: An error when the message cannot be sent.
-        func lease(priority: Int = 0) throws {
-            try client.send(PoolRequest.lease(LeaseTerms(source: "base", timeToLive: 60, priority: priority)))
+        func lease(priority: Int = 0, requestID: UUID? = nil) throws {
+            try client.send(PoolRequest.lease(Self.terms(priority: priority, requestID: requestID)))
+        }
+
+        /// Returns the terms of a request for `base`.
+        ///
+        /// - Parameters:
+        ///   - priority: The request's priority.
+        ///   - requestID: The identifier that names the request when the client sends it again.
+        /// - Returns: The terms.
+        static func terms(priority: Int = 0, requestID: UUID? = nil) -> LeaseTerms {
+            LeaseTerms(source: "base", timeToLive: 60, priority: priority, requestID: requestID)
+        }
+
+        /// Connects the client again on a new connection.
+        ///
+        /// - Parameter daemon: The daemon that serves the connection.
+        /// - Returns: The new connection.
+        /// - Throws: An error when the connection fails.
+        func reconnectClient(to daemon: PoolDaemon) async throws -> MessageChannel {
+            try await pool.pairedClient(of: daemon, owner: .client(clientKey), priorityCeiling: 1, name: "agent")
         }
 
         /// Waits for the next grant on the host's connection.
@@ -294,7 +315,7 @@ struct PlacementTests {
         #expect(placed.key == hostKey)
         #expect(placed.name == "mini")
 
-        let record = try TrustedHost.introduce(placed, in: clientDirectory)
+        let record = try TrustedHost.introduce(placed, by: paired.key, in: clientDirectory)
         let channel = try await PoolClient.connect(to: record, directory: clientDirectory)
         try channel.send(PoolRequest.lease(LeaseTerms(source: "base", timeToLive: 60)))
         #expect(try await next(channel).lease?.phase == .starting)
@@ -302,6 +323,97 @@ struct PlacementTests {
         #expect(await host.summary().leases.count == 1)
         channel.close()
         await host.shutdown()
+        await coordinator.stop()
+    }
+
+    /// Gives a request back its place when its Mac sends it again after the connection closed,
+    /// and sends the host's acceptance to the new connection.
+    @Test func returnsARequestToItsMac() async throws {
+        let coordinator = try await Coordinator(available: 0)
+        let requestID = UUID()
+        try coordinator.lease(requestID: requestID)
+        #expect(try await next(coordinator.client) == .queued(position: 1))
+        let other = try await coordinator.pool.pairedClient(
+            of: coordinator.daemon,
+            owner: LeaseLedgerTests.paired("c"),
+            name: "other",
+        )
+        try other.send(PoolRequest.lease(Coordinator.terms(requestID: UUID())))
+        #expect(try await next(other) == .queued(position: 2))
+        coordinator.client.close()
+
+        let client = try await coordinator.reconnectClient(to: coordinator.daemon)
+        try client.send(PoolRequest.lease(Coordinator.terms(requestID: requestID)))
+        #expect(try await next(client) == .queued(position: 1))
+        #expect(await coordinator.daemon.summary().queue.count == 2)
+
+        try coordinator.report(available: 1)
+        let grant = try await coordinator.nextGrant()
+        #expect(grant.client == coordinator.clientKey)
+        try coordinator.host.send(PoolRequest.granted(ticket: grant.ticket))
+        #expect(try await next(client) == .placed(coordinator.placed))
+        other.close()
+        client.close()
+        await coordinator.stop()
+    }
+
+    /// Stores the queue, restores it after a restart, and takes the request back before any host
+    /// reports again.
+    @Test func keepsTheQueueAcrossARestart() async throws {
+        let coordinator = try await Coordinator(available: 0)
+        let requestID = UUID()
+        try coordinator.lease(requestID: requestID)
+        #expect(try await next(coordinator.client) == .queued(position: 1))
+        // A request without an identifier cannot return to its Mac, so the coordinator does not
+        // store it.
+        let unnamed = try await coordinator.reconnectClient(to: coordinator.daemon)
+        try unnamed.send(PoolRequest.lease(Coordinator.terms()))
+        #expect(try await next(unnamed) == .queued(position: 2))
+        unnamed.close()
+        await coordinator.stop()
+
+        let restarted = try await coordinator.pool.start(slots: 1)
+        #expect(await restarted.summary().queue.map(\.source) == ["base"])
+        let client = try await coordinator.reconnectClient(to: restarted)
+        try client.send(PoolRequest.lease(Coordinator.terms(requestID: requestID)))
+        #expect(try await next(client) == .queued(position: 1))
+
+        let host = try await coordinator.pool.pairedClient(
+            of: restarted,
+            owner: .client(coordinator.hostKey),
+            mayHost: true,
+            name: "mini",
+        )
+        try host.send(PoolRequest.report(Self.report(1)))
+        guard case let .grant(grant) = try await next(host) else {
+            Issue.record("the restarted coordinator sent no grant")
+            return
+        }
+        #expect(grant.client == coordinator.clientKey)
+        try host.send(PoolRequest.granted(ticket: grant.ticket))
+        #expect(try await next(client) == .placed(coordinator.placed))
+        #expect(await restarted.summary().queue.isEmpty)
+        host.close()
+        client.close()
+        await restarted.shutdown()
+    }
+
+    /// Removes a request whose Mac does not send it again within the limit.
+    @Test func forgetsARequestWhoseMacStaysAway() async throws {
+        let coordinator = try await Coordinator(available: 0)
+        try coordinator.lease(requestID: UUID())
+        #expect(try await next(coordinator.client) == .queued(position: 1))
+        coordinator.client.close()
+        let pool = coordinator.pool
+        let daemon = coordinator.daemon
+        // Each step lets more than the limit pass, so the step after the daemon notices the
+        // closed connection removes the request.
+        #expect(await eventually {
+            pool.clock.advance(by: PlacementQueue.awayLimit / .seconds(1) + 1)
+            await daemon.tick()
+            return await daemon.summary().queue.isEmpty
+        })
+        #expect(pool.logs.entries("A Mac did not return to its request in this coordinator's queue").count == 1)
         await coordinator.stop()
     }
 }

@@ -12,14 +12,15 @@ struct PlacementQueueTests {
     /// - Parameters:
     ///   - client: The connection's number.
     ///   - priority: The request's priority.
+    ///   - requestID: The identifier that names the request when the Mac sends it again.
     /// - Returns: The request.
-    private static func request(_ client: UInt64, priority: Int = 0) -> PlacementQueue.Request {
+    private static func request(_ client: UInt64, priority: Int = 0, requestID: UUID? = nil) -> PlacementQueue.Request {
         PlacementQueue.Request(
             client: ClientID(value: client),
             key: randomKey(),
             name: "mac\(client)",
-            terms: LeaseTerms(source: "base", timeToLive: 60, priority: priority),
-            since: Date(),
+            terms: LeaseTerms(source: "base", timeToLive: 60, priority: priority, requestID: requestID),
+            since: Date(timeIntervalSince1970: 1_800_000_000),
         )
     }
 
@@ -39,7 +40,7 @@ struct PlacementQueueTests {
         #expect(queue.enqueue(Self.request(1)) == 1)
         #expect(queue.enqueue(Self.request(2)) == 2)
         #expect(queue.enqueue(Self.request(3, priority: 1)) == 1)
-        #expect(queue.requests.map(\.client.value) == [3, 1, 2])
+        #expect(queue.requests.map(\.client?.value) == [3, 1, 2])
         #expect(queue.waitingPosition(of: ClientID(value: 2)) == 3)
     }
 
@@ -100,7 +101,7 @@ struct PlacementQueueTests {
     }
 
     /// Withdraws expired grants and the grants of a host that left, and removes the requests of
-    /// a closed connection.
+    /// a closed connection that have no identifier.
     @Test func withdrawsGrants() {
         var queue = PlacementQueue()
         queue.enqueue(Self.request(1))
@@ -118,7 +119,72 @@ struct PlacementQueueTests {
         #expect(queue.hostLeft(mini).count == 2)
         #expect(queue.requests.allSatisfy { $0.grant == nil && $0.declinedBy.isEmpty })
         #expect(queue.count(of: queue.requests[0].key) == 1)
-        queue.remove(client: ClientID(value: 1))
-        #expect(queue.requests.map(\.client.value) == [2])
+        queue.disconnect(ClientID(value: 1), at: Self.deadline)
+        #expect(queue.requests.map(\.client?.value) == [2])
+    }
+
+    /// Keeps the place of a request whose connection closed, sends it no grant while its Mac is
+    /// away, and gives it to the Mac's next connection.
+    @Test func keepsTheRequestOfAMacThatLeft() {
+        var queue = PlacementQueue()
+        let away = Self.request(1, requestID: UUID())
+        queue.enqueue(away)
+        queue.enqueue(Self.request(2))
+        let mini = randomKey()
+        _ = queue.place(on: [Self.host(mini, available: 1)], until: Self.deadline)
+        #expect(queue.requests[0].grant != nil)
+
+        let left = SuspendingClock().now
+        queue.disconnect(ClientID(value: 1), at: left)
+        #expect(queue.requests.map(\.presence) == [.away(since: left), .connected(ClientID(value: 2))])
+        #expect(queue.requests[0].grant == nil)
+        #expect(queue.answer(ticket: 1, from: mini, isAccepted: true) == .unknown)
+        let placements = queue.place(on: [Self.host(mini, available: 2)], until: Self.deadline)
+        #expect(placements.map(\.grantedClient) == [queue.requests[1].key])
+
+        let stranger = queue.takeOver(away.terms.requestID, from: randomKey(), by: ClientID(value: 3))
+        let unnamed = queue.takeOver(nil, from: away.key, by: ClientID(value: 3))
+        let returned = queue.takeOver(away.terms.requestID, from: away.key, by: ClientID(value: 3))
+        #expect(!stranger && !unnamed && returned)
+        #expect(queue.waitingPosition(of: ClientID(value: 3)) == 1)
+    }
+
+    /// Removes a request whose Mac stayed away for the limit.
+    @Test func removesAbandonedRequests() {
+        var queue = PlacementQueue()
+        queue.enqueue(Self.request(1, requestID: UUID()))
+        let left = SuspendingClock().now
+        queue.disconnect(ClientID(value: 1), at: left)
+        #expect(queue.removeAbandoned(at: left + PlacementQueue.awayLimit - .seconds(1)).isEmpty)
+        #expect(queue.removeAbandoned(at: left + PlacementQueue.awayLimit).count == 1)
+        #expect(queue.requests.isEmpty)
+    }
+
+    /// Stores only requests with an identifier and restores them with their Macs away.
+    @Test func restoresStoredRequests() {
+        var queue = PlacementQueue()
+        let kept = Self.request(1, requestID: UUID())
+        queue.enqueue(kept)
+        queue.enqueue(Self.request(2))
+        let stored = PlacementQueue.StoredRequest(key: kept.key, name: kept.name, terms: kept.terms, since: kept.since)
+        #expect(queue.stored == [stored])
+
+        let started = SuspendingClock().now
+        var restored = PlacementQueue(restoring: queue.stored, at: started)
+        #expect(restored.requests.map(\.presence) == [.away(since: started)])
+        #expect(restored.holds(kept.terms.requestID, of: kept.key))
+        let placements = restored.place(on: [Self.host(randomKey(), available: 1)], until: Self.deadline)
+        #expect(placements.isEmpty)
+    }
+}
+
+/// The Mac of a placement as the tests compare it.
+private extension PlacementQueue.Placement {
+    /// The Mac that a grant names, or `nil` for a request that the coordinator serves itself.
+    var grantedClient: KeyFingerprint? {
+        guard case let .remote(grant, _) = self else {
+            return nil
+        }
+        return grant.client
     }
 }

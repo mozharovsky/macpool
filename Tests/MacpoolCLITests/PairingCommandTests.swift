@@ -249,15 +249,18 @@ struct PairingCommandTests {
     }
 }
 
-/// A daemon in the test process that listens for paired Macs on 127.0.0.1 under the name `lab`.
+/// A daemon in the test process that listens for paired Macs on 127.0.0.1.
 ///
 /// The daemon launches no supervisors, because the tests lease nothing.
-private final class PairingDaemon {
+final class PairingDaemon {
     /// The temporary directory that holds the data directories.
     private let parent: URL
 
     /// The daemon's data directory.
     let directory: PoolDirectory
+
+    /// The name that the daemon gives Macs that pair with it.
+    let name: String
 
     /// The daemon.
     let daemon: PoolDaemon
@@ -270,18 +273,27 @@ private final class PairingDaemon {
 
     /// Starts the daemon and waits until it listens.
     ///
-    /// - Parameter listening: Whether the daemon listens for paired Macs.
+    /// - Parameters:
+    ///   - name: The name that the daemon gives Macs that pair with it.
+    ///   - listening: Whether the daemon listens for paired Macs.
+    ///   - awakeTime: The daemon's clock that stops while this Mac sleeps.
     /// - Throws: An error when the daemon does not start or does not listen within 10 seconds.
-    init(listening: Bool = true) async throws {
+    init(
+        name: String = "lab",
+        listening: Bool = true,
+        awakeTime: @escaping @Sendable () -> SuspendingClock.Instant = { SuspendingClock().now },
+    ) async throws {
+        self.name = name
         parent = FileManager.default.temporaryDirectory
             .appending(path: "mp-" + UUID().uuidString.prefix(8).lowercased(), directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false)
         directory = PoolDirectory(root: parent.appending(path: "pool", directoryHint: .isDirectory))
-        let peers = PeerSettings(name: "lab", address: "127.0.0.1", port: 0, retryInterval: .milliseconds(100))
+        let peers = PeerSettings(name: name, address: "127.0.0.1", port: 0, retryInterval: .milliseconds(100))
         daemon = try PoolDaemon(configuration: PoolDaemon.Configuration(
             directory: directory,
             launcher: ProcessSupervisorLauncher(executable: URL(filePath: "/usr/bin/false")),
             peers: listening ? peers : nil,
+            awakeTime: awakeTime,
             tickInterval: nil,
             logger: Logger(label: "macpool.test") { _ in SwiftLogNoOpLogHandler() },
         ))
@@ -318,6 +330,15 @@ private final class PairingDaemon {
         let command = try #require(
             try Macpool.parseAsRoot(["host", "invite", "--data-dir", path] + options) as? HostInviteCommand,
         )
+        return try await invite(command)
+    }
+
+    /// Runs a parsed `macpool host invite` and waits for its code.
+    ///
+    /// - Parameter command: The command.
+    /// - Returns: The running invitation.
+    /// - Throws: An error when the command ends before it prints a code.
+    private func invite(_ command: HostInviteCommand) async throws -> RunningInvitation {
         let output = PrintedLines()
         let warnings = PrintedLines()
         let task = Task { try await command.perform(printing: output.append, warning: warnings.append) }
@@ -347,10 +368,32 @@ private final class PairingDaemon {
     /// - Throws: An error when the invitation or the pairing fails.
     func pairedClient() async throws -> PoolDirectory {
         let client = try clientDirectory()
-        let invitation = try await invite()
+        try await pair(client)
+        return client
+    }
+
+    /// Pairs a client Mac named `runner` through `host invite`.
+    ///
+    /// - Parameters:
+    ///   - client: The client's data directory, which may hold other paired hosts.
+    ///   - options: The options of `host invite` after `--data-dir`.
+    /// - Throws: An error when the invitation or the pairing fails.
+    func pair(_ client: PoolDirectory, inviting options: String...) async throws {
+        let command = try #require(
+            try Macpool.parseAsRoot(["host", "invite", "--data-dir", path] + options) as? HostInviteCommand,
+        )
+        let invitation = try await invite(command)
         _ = try await PoolClient.pair(using: invitation.code, name: "runner", directory: client)
         _ = try await invitation.finish()
-        return client
+    }
+
+    /// Connects a paired client Mac to the daemon.
+    ///
+    /// - Parameter client: The client's data directory.
+    /// - Returns: A connection that is ready for requests.
+    /// - Throws: An error when the client has not paired with the daemon or the connection fails.
+    func connect(from client: PoolDirectory) async throws -> MessageChannel {
+        try await PoolClient.connect(to: TrustedHost.named(name, in: client), directory: client)
     }
 
     /// Returns the fingerprint of the key in a data directory.
@@ -368,8 +411,23 @@ private final class PairingDaemon {
     }
 }
 
+/// Waits up to 10 seconds for a condition.
+///
+/// - Parameter condition: The condition.
+/// - Returns: Whether the condition held before the deadline.
+func eventually(_ condition: () async -> Bool) async -> Bool {
+    let deadline = ContinuousClock.now + .seconds(10)
+    while ContinuousClock.now < deadline {
+        if await condition() {
+            return true
+        }
+        try? await Task.sleep(for: .milliseconds(20))
+    }
+    return false
+}
+
 /// The lines that a command printed, in order.
-private final class PrintedLines: Sendable {
+final class PrintedLines: Sendable {
     /// The lines.
     private let lines = Mutex<[String]>([])
 
@@ -387,7 +445,7 @@ private final class PrintedLines: Sendable {
 }
 
 /// A run of `macpool host invite` in a task.
-private struct RunningInvitation {
+struct RunningInvitation {
     /// The code that the command printed.
     let code: PairingCode
 
