@@ -86,6 +86,44 @@ struct TrustListTests {
         }
     }
 
+    /// Finds the host that this Mac paired with when a placed host has the same name, and fails
+    /// when the name still matches two hosts.
+    @Test func prefersTheDirectlyPairedHostOfAName() throws {
+        let root = try ShortDirectory()
+        let directory = PoolDirectory(root: root.url.appending(path: "pool", directoryHint: .isDirectory))
+        let pairedAt = Date(timeIntervalSince1970: 1_800_000_000)
+        let coordinator = randomKey()
+        let direct = TrustedHost(key: randomKey(), name: "hub", address: "192.0.2.10", port: 7373, pairedAt: pairedAt)
+        var hosts = TrustList<TrustedHost>()
+        for (index, name) in ["hub", "mini", "mini"].enumerated() {
+            var placed = TrustedHost(
+                key: randomKey(),
+                name: name,
+                address: "192.0.2.\(20 + index)",
+                port: 7373,
+                pairedAt: pairedAt,
+            )
+            placed.introducedBy = coordinator
+            hosts.insert(placed)
+        }
+        hosts.insert(direct)
+        try hosts.save(to: directory)
+
+        #expect(try TrustedHost.named("hub", in: directory) == direct)
+        let ambiguous = "2 paired hosts have the name mini. Give the host's short key from macpool pool list"
+        #expect(throws: PoolError.invalidRequest(reason: ambiguous)) {
+            try TrustedHost.named("mini", in: directory)
+        }
+
+        var twin = direct
+        twin.key = randomKey()
+        hosts.insert(twin)
+        try hosts.save(to: directory)
+        #expect(throws: PoolError.invalidRequest(reason: ambiguous.replacingOccurrences(of: "mini", with: "hub"))) {
+            try TrustedHost.named("hub", in: directory)
+        }
+    }
+
     /// Records the host that a coordinator placed a lease on with the coordinator, and changes
     /// only the address and port of a host that the list already names.
     @Test func recordsAPlacedHost() throws {

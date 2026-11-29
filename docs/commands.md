@@ -279,8 +279,9 @@ alias of its own, because every clone has its own host key. `macpool ssh` logs i
 the lease pins and needs none of these options.
 
 The command exits with status 0 when the stream ends normally. A short key in `--pool` names its
-host even when other hosts have that text as their name. If no short key matches and two paired
-hosts have the name, the command fails and asks for the short key.
+host even when other hosts have that text as their name. If no short key matches, a host that this
+Mac paired with comes before the hosts of that name that a coordinator placed a lease on. If two
+hosts are still left, the command fails and asks for the short key.
 
 The daemon ends the stream when the lease stops being ready, when the host revokes this Mac or no
 longer accepts it, and when the daemon stops. Over the local socket such an end looks normal to
