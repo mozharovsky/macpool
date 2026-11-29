@@ -494,7 +494,9 @@ struct LeaseCommand: AsyncParsableCommand {
     /// with that address.
     ///
     /// The call tries the addresses in the order of ``candidates(of:recorded:)``. The host must
-    /// present its key at each address.
+    /// present its key at each address. If another Mac answers at an address, the call moves on to
+    /// the next one. Macs that run VMs usually share the NAT gateway address, so another Mac's
+    /// daemon may listen at an address of the placed host.
     ///
     /// - Parameters:
     ///   - placed: The host from the coordinator's placement.
@@ -520,12 +522,24 @@ struct LeaseCommand: AsyncParsableCommand {
             selection.host = host.key.shortKey
             do throws(CommandError) {
                 return try await selection.connect(in: directory)
-            } catch where index < candidates.count - 1 && LeaseFallback.isUnreachable(error) {
+            } catch where index < candidates.count - 1 && Self.isElsewhere(error) {
                 Report.warning("The host \(host.key.shortKey) cannot be reached at \(candidate.address): \(error)")
             }
         }
         // The loop returns or throws at the last address, and a placement names one address at least.
         throw .pool(.connectionClosed)
+    }
+
+    /// Reports whether an error shows that a placed host does not listen at the address that the
+    /// command tried.
+    ///
+    /// - Parameter error: The error of the attempt to connect.
+    /// - Returns: `true` when nothing answered or another Mac presented its key.
+    private static func isElsewhere(_ error: CommandError) -> Bool {
+        if case .pool(.hostKeyMismatch) = error {
+            return true
+        }
+        return LeaseFallback.isUnreachable(error)
     }
 
     /// Orders the addresses of a placed host for the attempts to connect.

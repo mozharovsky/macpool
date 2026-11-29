@@ -48,18 +48,23 @@ struct LeasePlacementTests {
         await hub.stop()
     }
 
-    /// Connects to the next address of a placed host when nothing listens at the first one.
+    /// Connects to the next address of a placed host when nothing listens at the first one and
+    /// another Mac answers at the second one.
     @Test func triesTheNextAddressOfAPlacedHost() async throws {
         let hub = try await PairingDaemon(name: "hub")
         let client = try hub.clientDirectory()
         try await hub.pair(client)
+        let stranger = try await PairingDaemon(name: "stranger")
         let mini = try await PairingDaemon(name: "mini")
         // The test reports for the daemon that listens at the second address, with its key.
         try await hub.pair(mini.directory, inviting: "--may-host")
         let reports = try await hub.connect(from: mini.directory)
         defer { reports.close() }
         var report = Self.report(available: 1)
-        report.otherAddresses = [HostAddress(address: "127.0.0.1", port: mini.port)]
+        report.otherAddresses = [
+            HostAddress(address: "127.0.0.1", port: stranger.port),
+            HostAddress(address: "127.0.0.1", port: mini.port),
+        ]
         try reports.send(PoolRequest.report(report))
         #expect(await eventually { await hub.daemon.summary().hosts.count == 1 })
 
@@ -73,17 +78,19 @@ struct LeasePlacementTests {
             Issue.record("the coordinator sent no grant")
             run.cancel()
             await hub.stop()
+            await stranger.stop()
             await mini.stop()
             return
         }
         try reports.send(PoolRequest.granted(ticket: grant.ticket))
-        // The daemon at the second address received no grant, so it refuses this Mac after the
-        // handshake. A refusal there shows that the command got past the first address.
+        // The daemon at the last address received no grant, so it refuses this Mac after the
+        // handshake. A refusal there shows that the command got past the other addresses.
         let result = await run.result
         guard case let .failure(error) = result, case let .pool(.greetingFailed(path, _))? = error as? CommandError
         else {
-            Issue.record("the command did not reach the second address: \(result)")
+            Issue.record("the command did not reach the last address: \(result)")
             await hub.stop()
+            await stranger.stop()
             await mini.stop()
             return
         }
@@ -91,6 +98,7 @@ struct LeasePlacementTests {
         let key = try PairingDaemon.key(of: mini.directory)
         #expect(try TrustedHost.paired(in: client).first { $0.key == key }?.port == mini.port)
         await hub.stop()
+        await stranger.stop()
         await mini.stop()
     }
 
