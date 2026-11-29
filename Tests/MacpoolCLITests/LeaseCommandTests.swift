@@ -500,6 +500,27 @@ final class SilentListener: Sendable {
         port = try #require(ready ? listener.port?.rawValue : nil, "the listener did not start")
     }
 
+    /// Waits for the next connection that the listener accepts.
+    ///
+    /// - Parameter timeout: The longest wait.
+    /// - Returns: The open connection, or `nil` when none arrives in time.
+    func nextConnection(within timeout: Duration) async -> MessageChannel? {
+        let accepted = accepted
+        return await withTaskGroup(of: MessageChannel?.self) { group in
+            group.addTask {
+                var iterator = accepted.makeAsyncIterator()
+                return await iterator.next()
+            }
+            group.addTask {
+                try? await Task.sleep(for: timeout)
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+    }
+
     /// Stops the listener.
     func stop() {
         listener.cancel()

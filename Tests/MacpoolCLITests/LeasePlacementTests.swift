@@ -132,8 +132,9 @@ struct LeasePlacementTests {
             return
         }
         try reports.send(PoolRequest.granted(ticket: grant.ticket))
-        // The attempt at the silent listener waits 10 seconds for the handshake.
-        try await Task.sleep(for: .seconds(1))
+        // Once the listener accepts, the command waits 10 seconds for the handshake.
+        let connection = try #require(await silent.nextConnection(within: .seconds(10)))
+        defer { connection.close() }
         let cancelled = ContinuousClock.now
         run.cancel()
         let result = await run.result
@@ -159,6 +160,8 @@ struct LeasePlacementTests {
         }
         #expect(order(nil) == ["192.0.2.10", "192.168.64.1", "2001:db8::10"])
         var record = TrustedHost(key: key, name: "mini", address: "2001:db8::10", port: 7373, pairedAt: Date())
+        #expect(order(record) == ["2001:db8::10", "192.0.2.10", "192.168.64.1"])
+        record.address = "2001:0db8:0:0:0:0:0:10"
         #expect(order(record) == ["2001:db8::10", "192.0.2.10", "192.168.64.1"])
         record.port = 7480
         #expect(order(record) == ["192.0.2.10", "192.168.64.1", "2001:db8::10"])

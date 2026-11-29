@@ -605,7 +605,10 @@ struct LeaseCommand: AsyncParsableCommand {
     ///   keep the order of `PlacedHost.candidates`.
     static func candidates(of placed: PlacedHost, recorded: TrustedHost?) -> [PlacedHost] {
         let isRecorded = { (candidate: PlacedHost) in
-            candidate.address == recorded?.address && candidate.port == recorded?.port
+            guard let recorded else {
+                return false
+            }
+            return candidate.port == recorded.port && PeerSettings.isSameAddress(candidate.address, recorded.address)
         }
         return placed.candidates.filter(isRecorded) + placed.candidates.filter { !isRecorded($0) }
     }
