@@ -24,6 +24,27 @@ struct DaemonCommandTests {
         #expect(run.listening.offeredSources == ["base": "/vms/base", "xcode": "/vms/xcode"])
     }
 
+    /// Listens on every address of a repeated `--listen` in order and writes each one into the
+    /// launchd job.
+    @Test func parsesSeveralListeners() throws {
+        let install = try #require(
+            try Macpool.parseAsRoot([
+                "daemon", "install", "--listen", "192.0.2.20", "--listen", "192.168.64.1:7480", "--listen", "::1",
+            ]) as? DaemonInstallCommand,
+        )
+        let settings = try #require(install.listening.settings)
+        #expect(settings.address == "192.0.2.20")
+        #expect(settings.port == 7373)
+        #expect(settings.otherAddresses == [
+            HostAddress(address: "192.168.64.1", port: 7480),
+            HostAddress(address: "::1", port: 7373),
+        ])
+        let arguments = install.agent(running: URL(filePath: "/opt/macpool")).peerArguments
+        #expect(arguments == ["--listen=192.0.2.20:7373", "--listen=192.168.64.1:7480", "--listen=[::1]:7373"])
+        let run = try #require(try Macpool.parseAsRoot(["daemon", "run"] + arguments) as? DaemonRunCommand)
+        #expect(run.listening.settings?.addresses == settings.addresses)
+    }
+
     /// Listens on the default port, names the host after this Mac, and resolves relative paths.
     @Test func appliesTheListenerDefaults() throws {
         let run = try #require(
@@ -60,11 +81,14 @@ struct DaemonCommandTests {
     }
 
     /// Refuses sources without a name or a bundle, a name with a slash, a name used twice, more
-    /// sources than a report to the coordinator names, a range with bits after its prefix, and
-    /// options that need `--listen` without it.
+    /// sources or addresses than a report to the coordinator names, an address used twice, a range
+    /// with bits after its prefix, and options that need `--listen` without it.
     @Test func refusesInvalidListenerOptions() {
         let tooMany = (0 ... HostReport.maximumSources).flatMap { ["--offer", "s\($0)=/vms/s\($0)"] }
+        let manyAddresses = (0 ... HostReport.maximumAddresses).flatMap { ["--listen", "192.0.2.\($0 + 1)"] }
         let invalid: [[String]] = [
+            manyAddresses,
+            ["--listen", "192.0.2.20", "--listen", "192.0.2.20:7480"],
             ["--listen", "192.0.2.20", "--coordinator", "hub"] + tooMany,
             ["--offer", "base=/vms/base"],
             ["--host-name", "lab"],
@@ -162,6 +186,27 @@ struct DaemonCommandTests {
             "listening for paired Macs on 192.0.2.20:7373",
             "allowing connections only from 192.0.2.0/24, fd7a:115c:a1e0::/48",
         ])
+        let several = PoolSummary(
+            slots: 2,
+            leases: [],
+            queue: [],
+            listener: ListenerSummary(
+                address: "192.0.2.20",
+                port: 7373,
+                problem: nil,
+                allowedSources: ["192.0.2.0/24"],
+            ),
+            otherListeners: [
+                ListenerSummary(address: "192.168.64.1", port: 7373, problem: "the address is not available"),
+                ListenerSummary(address: "::1", port: 7480, problem: nil),
+            ],
+        )
+        #expect(LeaseOutput.table(several).dropFirst() == [
+            "listening for paired Macs on 192.0.2.20:7373",
+            "not listening for paired Macs on 192.168.64.1:7373: the address is not available",
+            "listening for paired Macs on [::1]:7480",
+            "allowing connections only from 192.0.2.0/24",
+        ])
     }
 
     /// Prints a table of the hosts that report to the daemon as their coordinator.
@@ -200,6 +245,14 @@ struct DaemonCommandTests {
         // isolates around the host's name a second time.
         #expect(LeaseOutput.table(pool, shown: PeerText.escaped).last
             == "\(other)  192.0.2.31:7480      1          1      0       0       12s ago   -")
+
+        var reachable = idle
+        reachable.otherAddresses = [HostAddress(address: "192.168.64.1", port: 7480)]
+        let several = PoolSummary(slots: 1, leases: [], queue: [], hosts: [
+            HostSummary(name: "attic", key: key, report: reachable, reportAge: 12),
+        ])
+        #expect(LeaseOutput.table(several).last
+            == "\(other)  192.0.2.31:7480, 192.168.64.1:7480  1          1      0       0       12s ago   -")
     }
 }
 

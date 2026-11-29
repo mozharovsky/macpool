@@ -489,6 +489,56 @@ struct PeerConnectionTests {
         }
     }
 
+    /// Listens on each address with its own port while another address cannot listen. Reports
+    /// the addresses that listen, and opens an invitation for the port of the address it names.
+    @Test func listensOnEveryAddress() async throws {
+        let fixture = try PoolFixture()
+        var settings = loopbackSettings()
+        // RFC 5737 reserves 192.0.2.0/24 for documentation, so no interface has this address.
+        settings.otherAddresses = [HostAddress(address: "::1", port: 0), HostAddress(address: "192.0.2.1", port: 0)]
+        let daemon = try await fixture.start(peers: settings)
+        let port = try await listeningPort(of: daemon)
+        #expect(await eventually {
+            let others = await daemon.summary().otherListeners
+            return others.count == 2 && others[0].problem == nil && others[1].problem != nil
+        })
+        let summary = await daemon.summary()
+        #expect(summary.listener == ListenerSummary(address: "127.0.0.1", port: port, problem: nil))
+        let other = try #require(summary.otherListeners.first)
+        #expect(other.address == "::1")
+        #expect(boundAddresses(port: other.port) == ["::1"])
+        #expect(summary.otherListeners.last?.address == "192.0.2.1")
+        let report = try #require(await daemon.hostReport())
+        #expect(report.addresses == [
+            HostAddress(address: "127.0.0.1", port: port),
+            HostAddress(address: "::1", port: other.port),
+        ])
+
+        let local = try await PoolClient.connect(to: fixture.directory)
+        try local.send(PoolRequest.invite(address: "::1", priorityCeiling: 0, mayHost: false))
+        guard case let .invitation(code, _) = try await next(local) else {
+            Issue.record("the daemon opened no invitation")
+            return
+        }
+        #expect(code.address == "::1")
+        #expect(code.port == other.port)
+        let root = try ShortDirectory()
+        let client = PoolDirectory(root: root.url.appending(path: "pool", directoryHint: .isDirectory))
+        _ = try await PoolClient.pair(using: code, name: "mini", directory: client)
+        #expect(try TrustedHost.paired(in: client).map(\.port) == [other.port])
+        local.close()
+
+        let missing = try await PoolClient.connect(to: fixture.directory)
+        try missing.send(PoolRequest.invite(address: "192.0.2.1", priorityCeiling: 0, mayHost: false))
+        guard case let .failure(message) = try await next(missing) else {
+            Issue.record("the daemon opened an invitation on an address where it does not listen")
+            return
+        }
+        #expect(message.contains("the host does not listen for paired Macs on 192.0.2.1:0: "))
+        missing.close()
+        await daemon.shutdown()
+    }
+
     /// Accepts numeric addresses and normalizes IPv6 addresses. Rejects host names, unspecified
     /// addresses, IPv6 zones, and IPv4 addresses that differ from their canonical dotted form.
     @Test func readsListenerAddresses() {

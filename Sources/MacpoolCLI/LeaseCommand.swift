@@ -299,14 +299,10 @@ struct LeaseCommand: AsyncParsableCommand {
                     break loop
                 }
                 isPlaced = true
-                let host = try pool { () throws(PoolError) in
-                    try TrustedHost.introduce(placed, by: coordinator, in: directory)
-                }
-                Report.line("placed host=\(host.key.shortKey)")
+                Report.line("placed host=\(placed.key.shortKey)")
                 reader.cancel()
                 channel.close()
-                selection.host = host.key.shortKey
-                channel = try await selection.connect(in: directory)
+                channel = try await Self.connect(to: placed, by: coordinator, selecting: &selection, in: directory)
                 try pool { () throws(PoolError) in try channel.send(PoolRequest.lease(terms)) }
                 reader = Self.read(channel, into: sink)
             case let .reply(.starting(lease)):
@@ -492,6 +488,61 @@ struct LeaseCommand: AsyncParsableCommand {
         // A CI job reads the command's status, and the host ends the lease by itself.
         Report.warning(error.description)
         return pending.status
+    }
+
+    /// Connects to a placed host at the first of its addresses that answers, and records the host
+    /// with that address.
+    ///
+    /// The call tries the addresses in the order of ``candidates(of:recorded:)``. The host must
+    /// present its key at each address.
+    ///
+    /// - Parameters:
+    ///   - placed: The host from the coordinator's placement.
+    ///   - coordinator: The fingerprint of the coordinator that placed the lease.
+    ///   - selection: The selection that the call points at the host.
+    ///   - directory: This Mac's data directory.
+    /// - Returns: The connection to the host.
+    /// - Throws: The error from the last address when no address answers, or
+    ///   ``CommandError/pool(_:)`` when the host cannot be recorded.
+    private static func connect(
+        to placed: PlacedHost,
+        by coordinator: KeyFingerprint,
+        selecting selection: inout HostSelection,
+        in directory: PoolDirectory,
+    ) async throws(CommandError) -> MessageChannel {
+        let recorded = try pool { () throws(PoolError) in try TrustedHost.paired(in: directory) }
+            .first { $0.key == placed.key }
+        let candidates = Self.candidates(of: placed, recorded: recorded)
+        for (index, candidate) in candidates.enumerated() {
+            let host = try pool { () throws(PoolError) in
+                try TrustedHost.introduce(candidate, by: coordinator, in: directory)
+            }
+            selection.host = host.key.shortKey
+            do throws(CommandError) {
+                return try await selection.connect(in: directory)
+            } catch where index < candidates.count - 1 && LeaseFallback.isUnreachable(error) {
+                Report.warning("The host \(host.key.shortKey) cannot be reached at \(candidate.address): \(error)")
+            }
+        }
+        // The loop returns or throws at the last address, and a placement names one address at least.
+        throw .pool(.connectionClosed)
+    }
+
+    /// Orders the addresses of a placed host for the attempts to connect.
+    ///
+    /// A guest may reach its own Mac at another address than other Macs do. Without this order, a
+    /// guest would wait for an address that it cannot reach on every placement.
+    ///
+    /// - Parameters:
+    ///   - placed: The host from the coordinator's placement.
+    ///   - recorded: This Mac's record of the host, or `nil` when the list names no such key.
+    /// - Returns: The host at each address. The address in `recorded` comes first, and the others
+    ///   keep the order of `PlacedHost.candidates`.
+    static func candidates(of placed: PlacedHost, recorded: TrustedHost?) -> [PlacedHost] {
+        let isRecorded = { (candidate: PlacedHost) in
+            candidate.address == recorded?.address && candidate.port == recorded?.port
+        }
+        return placed.candidates.filter(isRecorded) + placed.candidates.filter { !isRecorded($0) }
     }
 
     /// Returns the key of the paired host that a selection names.

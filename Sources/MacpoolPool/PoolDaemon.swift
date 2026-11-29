@@ -309,19 +309,27 @@ public actor PoolDaemon {
     /// The client socket while the daemon listens.
     private var listener: SocketListener?
 
-    /// The listener for paired Macs while it listens.
-    private var peerListener: PeerListener?
+    /// The listeners for paired Macs that listen, keyed by the position of their address in
+    /// ``PeerSettings/addresses``.
+    private var peerListeners: [Int: PeerListener] = [:]
+
+    /// The handshake places that the listeners for paired Macs share, so the limits hold for all
+    /// of them together.
+    private let handshakePlaces = HandshakeCount(
+        limit: PeerListener.handshakeLimit,
+        sourceLimit: PeerListener.sourceHandshakeLimit,
+    )
 
     /// The number of files that the process may open, which ``start()`` reads after it raised
     /// the limit, or `nil` when the limit cannot be read.
     private var openFileLimit: rlim_t?
 
-    /// Why the listener for paired Macs last failed to start or stopped, or `nil` after it
-    /// started.
+    /// Why each listener for paired Macs last failed to start or stopped, keyed by the position
+    /// of its address. A listener that started has no entry.
     ///
     /// The daemon logs a failure only when its reason differs from this one. A failure that
     /// repeats on every attempt therefore appears in the log once.
-    private var peerListenerFailure: String?
+    private var peerListenerFailures: [Int: String] = [:]
 
     /// The most connections that one paired Mac may have at once.
     ///
@@ -550,22 +558,26 @@ public actor PoolDaemon {
             })
         }
         if let peers = configuration.peers {
-            loops.append(Task { [weak self] in
-                while !Task.isCancelled {
-                    switch await self?.openPeerListener(peers) ?? .stopped {
-                    case let .listening(listener):
-                        for await peer in listener.connections {
-                            await self?.acceptPeer(peer)
+            // Each address listens and retries on its own, because one address can be missing
+            // while the others work.
+            for index in peers.addresses.indices {
+                loops.append(Task { [weak self] in
+                    while !Task.isCancelled {
+                        switch await self?.openPeerListener(peers, at: index) ?? .stopped {
+                        case let .listening(listener):
+                            for await peer in listener.connections {
+                                await self?.acceptPeer(peer)
+                            }
+                            await self?.peerListenerStopped(listener, at: index)
+                        case .failed:
+                            break
+                        case .stopped:
+                            return
                         }
-                        await self?.peerListenerStopped(listener)
-                    case .failed:
-                        break
-                    case .stopped:
-                        return
+                        try? await Task.sleep(for: peers.retryInterval)
                     }
-                    try? await Task.sleep(for: peers.retryInterval)
-                }
-            })
+                })
+            }
             if let coordinator = peers.coordinator {
                 loops.append(Task { [weak self] in
                     while !Task.isCancelled {
@@ -592,8 +604,10 @@ public actor PoolDaemon {
         loops = []
         listener?.close()
         listener = nil
-        peerListener?.close()
-        peerListener = nil
+        for peerListener in peerListeners.values {
+            peerListener.close()
+        }
+        peerListeners = [:]
         for client in clients.values {
             client.channel.close()
         }
@@ -672,7 +686,9 @@ public actor PoolDaemon {
     public func summary() -> PoolSummary {
         var summary = ledger.summary(for: .local)
         summary.images = configuration.directory.images()
-        summary.listener = listenerSummary()
+        let listeners = listenerSummaries()
+        summary.listener = listeners.first
+        summary.otherListeners = Array(listeners.dropFirst())
         summary.hosts = hostRegistry.summaries(at: configuration.awakeTime())
         summary.queue += placementSummaries(for: .local)
         return summary
@@ -709,21 +725,24 @@ public actor PoolDaemon {
         Task { await self.serve(client, owner: owner, on: channel) }
     }
 
-    /// Starts the listener for paired Macs, loading this Mac's key and the list of paired clients
+    /// Starts a listener for paired Macs, loading this Mac's key and the list of paired clients
     /// first.
     ///
     /// A failure is logged once until its reason changes or the listener starts.
     ///
-    /// - Parameter settings: The address and the port.
+    /// - Parameters:
+    ///   - settings: The addresses, the ports, and the allowed ranges.
+    ///   - index: The position of the listener's address in ``PeerSettings/addresses``.
     /// - Returns: The listener, ``PeerListenerAttempt/failed`` when the limit of open files is too
     ///   low or the key, the list, or the port failed, or ``PeerListenerAttempt/stopped`` after
     ///   ``shutdown()``.
-    private func openPeerListener(_ settings: PeerSettings) async -> PeerListenerAttempt {
+    private func openPeerListener(_ settings: PeerSettings, at index: Int) async -> PeerListenerAttempt {
         guard !isShutDown else {
             return .stopped
         }
+        let endpoint = settings.addresses[index]
         if let refusal = OpenFileLimit.peerRefusal(for: openFileLimit) {
-            return peerListenerFailed(refusal)
+            return peerListenerFailed(refusal, on: endpoint, at: index)
         }
         let started: PeerListener
         do throws(PoolError) {
@@ -738,6 +757,7 @@ public actor PoolDaemon {
             started = try await PeerListener(
                 identity: identity,
                 settings: settings,
+                endpoint: endpoint,
                 logger: configuration.logger,
                 now: now,
                 admits: { key in
@@ -751,34 +771,37 @@ public actor PoolDaemon {
                     // coordinator. acceptPeer(_:) checks the grant again.
                     return introduced.contains(key) || invitation.isOpen(at: now())
                 },
-                handshakeLimit: PeerListener.handshakeLimit,
-                sourceHandshakeLimit: PeerListener.sourceHandshakeLimit,
+                places: handshakePlaces,
             )
         } catch {
-            return peerListenerFailed(error.description)
+            return peerListenerFailed(error.description, on: endpoint, at: index)
         }
         guard !isShutDown else {
             started.close()
             return .stopped
         }
-        peerListener = started
-        peerListenerFailure = nil
+        peerListeners[index] = started
+        peerListenerFailures[index] = nil
         configuration.logger.info("Listening for paired Macs", metadata: [
-            "address": "\(settings.address)",
+            "address": "\(endpoint.address)",
             "port": "\(started.port)",
         ])
         return .listening(started)
     }
 
-    /// Logs why the listener for paired Macs cannot start, unless the last attempt failed for the
+    /// Logs why a listener for paired Macs cannot start, unless its last attempt failed for the
     /// same reason.
     ///
-    /// - Parameter reason: Why the listener cannot start.
+    /// - Parameters:
+    ///   - reason: Why the listener cannot start.
+    ///   - endpoint: The listener's address and port.
+    ///   - index: The position of the listener's address in ``PeerSettings/addresses``.
     /// - Returns: ``PeerListenerAttempt/failed``.
-    private func peerListenerFailed(_ reason: String) -> PeerListenerAttempt {
-        if peerListenerFailure != reason {
-            peerListenerFailure = reason
+    private func peerListenerFailed(_ reason: String, on endpoint: HostAddress, at index: Int) -> PeerListenerAttempt {
+        if peerListenerFailures[index] != reason {
+            peerListenerFailures[index] = reason
             configuration.logger.error("The listener for paired Macs cannot start", metadata: [
+                "address": "\(endpoint)",
                 "reason": "\(reason)",
             ])
         }
@@ -787,15 +810,17 @@ public actor PoolDaemon {
 
     /// Forgets a listener for paired Macs that stopped accepting connections.
     ///
-    /// - Parameter stopped: The listener whose connections ended.
-    private func peerListenerStopped(_ stopped: PeerListener) {
-        guard !isShutDown, peerListener === stopped else {
+    /// - Parameters:
+    ///   - stopped: The listener whose connections ended.
+    ///   - index: The position of the listener's address in ``PeerSettings/addresses``.
+    private func peerListenerStopped(_ stopped: PeerListener, at index: Int) {
+        guard !isShutDown, peerListeners[index] === stopped else {
             return
         }
         stopped.close()
-        peerListener = nil
-        peerListenerFailure = "the listener stopped"
-        configuration.logger.error("The listener for paired Macs stopped")
+        peerListeners[index] = nil
+        peerListenerFailures[index] = "the listener stopped"
+        configuration.logger.error("The listener for paired Macs stopped", metadata: ["port": "\(stopped.port)"])
     }
 
     /// Serves a Mac whose handshake succeeded as a paired client or as a Mac that pairs.
@@ -944,7 +969,7 @@ public actor PoolDaemon {
         guard PairedMac.isValidName(name) else {
             return .failure("the name of this Mac must have \(PairedMac.nameRule)")
         }
-        guard let hostKey = peerListener?.hostKey, let hostName = configuration.peers?.name else {
+        guard let hostKey = peerListeners.values.first?.hostKey, let hostName = configuration.peers?.name else {
             return .failure("the host stopped listening for Macs")
         }
         // A secret that is not base32 counts as a wrong one.
@@ -1138,9 +1163,16 @@ public actor PoolDaemon {
         guard priorityCeiling >= 0 else {
             throw .invalidRequest(reason: "the priority ceiling must be 0 or more")
         }
-        guard let listener = peerListener, let peers = configuration.peers else {
-            throw .invalidRequest(reason: "the host does not listen for paired Macs"
-                + (peerListenerFailure.map { ": \($0)" } ?? ""))
+        guard let peers = configuration.peers else {
+            throw .invalidRequest(reason: "the host does not listen for paired Macs")
+        }
+        // A code for one of the listeners' addresses takes that listener's port. Another address,
+        // such as a DNS name of this Mac, takes the port of the first listener.
+        let index = address.flatMap { text in peers.addresses.firstIndex { $0.address == text } } ?? 0
+        guard let listener = peerListeners[index] else {
+            let place = peers.otherAddresses.isEmpty ? "" : " on \(peers.addresses[index])"
+            throw .invalidRequest(reason: "the host does not listen for paired Macs\(place)"
+                + (peerListenerFailures[index].map { ": \($0)" } ?? ""))
         }
         // The listener binds only a numeric address, which a code can always carry.
         let address = address ?? peers.address
@@ -1176,25 +1208,34 @@ public actor PoolDaemon {
         return .invitation(code, expiresAt: opened.expiresAt)
     }
 
-    /// The port on which the daemon listens for paired Macs, or `nil` while it does not listen.
+    /// The port on which the daemon listens for paired Macs at ``PeerSettings/address``, or `nil`
+    /// while that listener does not listen.
     var peerPort: UInt16? {
-        peerListener?.port
+        peerListeners[0]?.port
     }
 
-    /// Describes the listener for paired Macs for the local user.
+    /// Describes the listeners for paired Macs for the local user.
     ///
-    /// - Returns: The address, the port, the reason of the last failure, and the allowed ranges, or
-    ///   `nil` when the configuration sets no listener.
-    private func listenerSummary() -> ListenerSummary? {
+    /// - Returns: The address, the port, the reason of the last failure, and the allowed ranges of
+    ///   each listener, in the order of ``PeerSettings/addresses``. The array is empty when the
+    ///   configuration sets no listener.
+    private func listenerSummaries() -> [ListenerSummary] {
         guard let peers = configuration.peers else {
-            return nil
+            return []
         }
         let ranges = peers.allowedSources.map(\.description)
-        guard let peerListener else {
-            let problem = peerListenerFailure ?? "the daemon has not started to listen yet"
-            return ListenerSummary(address: peers.address, port: peers.port, problem: problem, allowedSources: ranges)
+        return peers.addresses.enumerated().map { index, endpoint in
+            guard let listener = peerListeners[index] else {
+                let problem = peerListenerFailures[index] ?? "the daemon has not started to listen yet"
+                return ListenerSummary(
+                    address: endpoint.address,
+                    port: endpoint.port,
+                    problem: problem,
+                    allowedSources: ranges,
+                )
+            }
+            return ListenerSummary(address: endpoint.address, port: listener.port, problem: nil, allowedSources: ranges)
         }
-        return ListenerSummary(address: peers.address, port: peerListener.port, problem: nil, allowedSources: ranges)
     }
 
     // MARK: Coordinator
@@ -1202,14 +1243,14 @@ public actor PoolDaemon {
     /// Connects to the coordinator, reports to it every ``reportInterval``, and returns when the
     /// connection ends.
     ///
-    /// The daemon connects only while it listens for paired Macs, because the coordinator's
-    /// clients could not reach this host otherwise. It reads the coordinator's record from the
-    /// list of paired hosts on each attempt. A new pairing with the coordinator therefore takes
-    /// effect at the next attempt.
+    /// The daemon connects only while one of its listeners for paired Macs listens, because the
+    /// coordinator's clients could not reach this host otherwise. It reads the coordinator's record
+    /// from the list of paired hosts on each attempt. A new pairing with the coordinator therefore
+    /// takes effect at the next attempt.
     ///
     /// - Parameter name: The coordinator's name or short key in the list of paired hosts.
     private func linkCoordinator(named name: String) async {
-        guard !isShutDown, peerListener != nil else {
+        guard !isShutDown, !peerListeners.isEmpty else {
             return
         }
         let coordinator: TrustedHost
@@ -1266,18 +1307,28 @@ public actor PoolDaemon {
 
     /// Describes this host for its coordinator.
     ///
-    /// - Returns: The report, or `nil` while the daemon does not listen for paired Macs. Clients
-    ///   could not reach this host then.
+    /// The report names the addresses of the listeners that listen, in the order of
+    /// ``PeerSettings/addresses``.
+    ///
+    /// - Returns: The report, or `nil` while no listener for paired Macs listens. Clients could
+    ///   not reach this host then.
     func hostReport() -> HostReport? {
-        guard let peers = configuration.peers, let peerListener else {
+        guard let peers = configuration.peers else {
+            return nil
+        }
+        let listening = peers.addresses.indices.compactMap { index in
+            peerListeners[index].map { HostAddress(address: peers.addresses[index].address, port: $0.port) }
+        }
+        guard let first = listening.first else {
             return nil
         }
         let slots = configuration.policy.slots
         let leases = ledger.leases.count
         let queued = ledger.queue.count
         return HostReport(
-            address: peers.address,
-            port: peerListener.port,
+            address: first.address,
+            port: first.port,
+            otherAddresses: Array(listening.dropFirst()),
             slots: slots,
             leases: leases,
             queued: queued,
@@ -2625,6 +2676,7 @@ public actor PoolDaemon {
                     key: entry.key,
                     address: entry.report.address,
                     port: entry.report.port,
+                    otherAddresses: entry.report.otherAddresses,
                 )), to: client)
             }
         case let .declined(request):
@@ -3658,7 +3710,7 @@ private extension PoolReply {
         case let .grant(grant):
             [grant.name, grant.source]
         case let .placed(host):
-            [host.name, host.address]
+            [host.name, host.address] + host.otherAddresses.map(\.address)
         }
     }
 }

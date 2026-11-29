@@ -431,11 +431,17 @@ public struct PoolSummary: Codable, Sendable, Equatable {
     /// Only clients on this Mac receive images. A paired Mac receives an empty array.
     public var images: [ImageSummary]
 
-    /// The state of the listener for paired Macs, or `nil` when the daemon serves only its local
-    /// socket.
+    /// The state of the listener for paired Macs at the first address, or `nil` when the daemon
+    /// serves only its local socket.
     ///
     /// Only clients on this Mac receive it.
     public var listener: ListenerSummary?
+
+    /// The states of the listeners for the other addresses, in the order of the daemon's
+    /// settings.
+    ///
+    /// Only clients on this Mac receive them.
+    public var otherListeners: [ListenerSummary]
 
     /// The hosts that report to this daemon as their coordinator, ordered by name and key.
     public var hosts: [HostSummary]
@@ -447,7 +453,8 @@ public struct PoolSummary: Codable, Sendable, Equatable {
     ///   - leases: The leases that hold a slot.
     ///   - queue: The requests that wait for a slot.
     ///   - images: The images in the data directory.
-    ///   - listener: The state of the listener for paired Macs, or `nil`.
+    ///   - listener: The state of the listener for paired Macs at the first address, or `nil`.
+    ///   - otherListeners: The states of the listeners for the other addresses.
     ///   - hosts: The hosts that report to this daemon.
     public init(
         slots: Int,
@@ -455,6 +462,7 @@ public struct PoolSummary: Codable, Sendable, Equatable {
         queue: [QueuedSummary],
         images: [ImageSummary] = [],
         listener: ListenerSummary? = nil,
+        otherListeners: [ListenerSummary] = [],
         hosts: [HostSummary] = [],
     ) {
         self.slots = slots
@@ -462,13 +470,15 @@ public struct PoolSummary: Codable, Sendable, Equatable {
         self.queue = queue
         self.images = images
         self.listener = listener
+        self.otherListeners = otherListeners
         self.hosts = hosts
     }
 
     /// Decodes a summary and treats a missing `images` key as no images.
     ///
     /// A daemon from before images existed sends no such key, and one from before listeners
-    /// existed sends no `listener` key. A missing `hosts` key means that no host reports.
+    /// existed sends no `listener` key. A missing `other_listeners` key means one listener at
+    /// most, and a missing `hosts` key means that no host reports.
     ///
     /// - Parameter decoder: The decoder.
     /// - Throws: `DecodingError` when a key is missing or holds a value of the wrong type.
@@ -479,7 +489,28 @@ public struct PoolSummary: Codable, Sendable, Equatable {
         queue = try container.decode([QueuedSummary].self, forKey: .queue)
         images = try container.decodeIfPresent([ImageSummary].self, forKey: .images) ?? []
         listener = try container.decodeIfPresent(ListenerSummary.self, forKey: .listener)
+        otherListeners = try container.decodeIfPresent([ListenerSummary].self, forKey: .otherListeners) ?? []
         hosts = try container.decodeIfPresent([HostSummary].self, forKey: .hosts) ?? []
+    }
+
+    /// Encodes the summary and leaves out `other_listeners` when the daemon has one listener at
+    /// most.
+    ///
+    /// A paired Mac therefore receives no key about listeners.
+    ///
+    /// - Parameter encoder: The encoder to write to.
+    /// - Throws: `EncodingError` when the encoder rejects a value.
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(slots, forKey: .slots)
+        try container.encode(leases, forKey: .leases)
+        try container.encode(queue, forKey: .queue)
+        try container.encode(images, forKey: .images)
+        try container.encodeIfPresent(listener, forKey: .listener)
+        if !otherListeners.isEmpty {
+            try container.encode(otherListeners, forKey: .otherListeners)
+        }
+        try container.encode(hosts, forKey: .hosts)
     }
 
     /// The JSON keys of the summary.
@@ -494,6 +525,8 @@ public struct PoolSummary: Codable, Sendable, Equatable {
         case images
         /// The `listener` key.
         case listener
+        /// The `other_listeners` key.
+        case otherListeners = "other_listeners"
         /// The `hosts` key.
         case hosts
     }

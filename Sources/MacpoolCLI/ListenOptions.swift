@@ -7,20 +7,27 @@ import MacpoolPool
 /// Without `--listen` the daemon serves only its local socket. `daemon install` writes the
 /// options into the launchd job with ``arguments``, so `daemon run` parses them again at each
 /// start of the job.
+///
+/// Each `--listen` adds a listener with the same key, limits, and `--allow-from` ranges. A guest
+/// on this Mac reaches the daemon only at the address of its network's gateway, so add that
+/// address for guests that pair or lease. An invitation without `--address` names the first
+/// address, and a coordinator from an older build forwards only that one.
 struct ListenOptions: ParsableArguments {
-    /// The address and port to listen on, or `nil` when the daemon serves only its local socket.
+    /// The addresses and ports to listen on, in the order of the command line. Without one the
+    /// daemon serves only its local socket.
     @Option(
         name: .customLong("listen"),
         help: ArgumentHelp(
             """
             Listens for paired Macs on a numeric IP address of this Mac, such as 192.0.2.20 or \
-            [2001:db8::20]:7373. The default port is \(ListenAddress.defaultPort).
+            [2001:db8::20]:7373. The default port is \(ListenAddress.defaultPort). Repeat it to listen \
+            on more addresses.
             """,
             valueName: "address[:port]",
         ),
         transform: ListenAddress.init(parsing:),
     )
-    var address: ListenAddress?
+    var addresses: [ListenAddress] = []
 
     /// The name that a Mac receives for this host when it pairs, or `nil` for this Mac's name in
     /// Sharing settings.
@@ -68,14 +75,22 @@ struct ListenOptions: ParsableArguments {
     )
     var coordinator: String?
 
-    /// Rejects options that need `--listen` without it, an invalid host name, and a source name
-    /// that appears twice.
+    /// Rejects options that need `--listen` without it, an address that appears twice, too many
+    /// addresses, an invalid host name, and a source name that appears twice.
     ///
     /// - Throws: `ValidationError` for each of these cases.
     func validate() throws {
-        guard address != nil || (hostName == nil && offers.isEmpty && allowedSources.isEmpty && coordinator == nil)
+        guard !addresses.isEmpty || (hostName == nil && offers.isEmpty && allowedSources.isEmpty && coordinator == nil)
         else {
             throw ValidationError("--host-name, --offer, --allow-from, and --coordinator need --listen.")
+        }
+        var listened: Set<String> = []
+        for address in addresses where !listened.insert(address.address).inserted {
+            throw ValidationError("--listen names the address \(address.address) twice.")
+        }
+        // A coordinator refuses a report with more addresses.
+        guard addresses.count <= HostReport.maximumAddresses else {
+            throw ValidationError("The daemon listens on at most \(HostReport.maximumAddresses) addresses.")
         }
         if let hostName, !PairedMac.isValidName(hostName) {
             throw ValidationError("--host-name takes \(PairedMac.nameRule).")
@@ -90,13 +105,14 @@ struct ListenOptions: ParsableArguments {
         }
     }
 
-    /// The listener's settings for the daemon, or `nil` without `--listen`.
+    /// The listeners' settings for the daemon, or `nil` without `--listen`.
     var settings: PeerSettings? {
-        address.map {
+        addresses.first.map {
             PeerSettings(
                 name: hostName,
                 address: $0.address,
                 port: $0.port,
+                otherAddresses: addresses.dropFirst().map { HostAddress(address: $0.address, port: $0.port) },
                 allowedSources: allowedSources,
                 coordinator: coordinator,
             )
@@ -113,10 +129,10 @@ struct ListenOptions: ParsableArguments {
     /// Each option and its value form one argument, such as `--host-name=lab`. A value that starts
     /// with `-` would otherwise read as another option.
     var arguments: [String] {
-        guard let address else {
+        guard !addresses.isEmpty else {
             return []
         }
-        var arguments = ["--listen=\(address)"]
+        var arguments = addresses.map { "--listen=\($0)" }
         if let hostName {
             arguments.append("--host-name=\(hostName)")
         }
@@ -218,7 +234,7 @@ struct ListenAddress: Equatable, CustomStringConvertible {
 
     /// The address and the port, with an IPv6 address in brackets.
     var description: String {
-        address.contains(":") ? "[\(address)]:\(port)" : "\(address):\(port)"
+        HostAddress(address: address, port: port).description
     }
 }
 

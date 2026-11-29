@@ -48,6 +48,72 @@ struct LeasePlacementTests {
         await hub.stop()
     }
 
+    /// Connects to the next address of a placed host when nothing listens at the first one.
+    @Test func triesTheNextAddressOfAPlacedHost() async throws {
+        let hub = try await PairingDaemon(name: "hub")
+        let client = try hub.clientDirectory()
+        try await hub.pair(client)
+        let mini = try await PairingDaemon(name: "mini")
+        // The test reports for the daemon that listens at the second address, with its key.
+        try await hub.pair(mini.directory, inviting: "--may-host")
+        let reports = try await hub.connect(from: mini.directory)
+        defer { reports.close() }
+        var report = Self.report(available: 1)
+        report.otherAddresses = [HostAddress(address: "127.0.0.1", port: mini.port)]
+        try reports.send(PoolRequest.report(report))
+        #expect(await eventually { await hub.daemon.summary().hosts.count == 1 })
+
+        let command = try #require(
+            try Macpool.parseAsRoot([
+                "lease", "--data-dir", client.root.path(percentEncoded: false), "--pool", "hub", "--from", "base",
+            ]) as? LeaseCommand,
+        )
+        let run = Task { try await command.run() }
+        guard case let .grant(grant) = try await reports.receive(PoolReply.self) else {
+            Issue.record("the coordinator sent no grant")
+            run.cancel()
+            await hub.stop()
+            await mini.stop()
+            return
+        }
+        try reports.send(PoolRequest.granted(ticket: grant.ticket))
+        // The daemon at the second address received no grant, so it refuses this Mac after the
+        // handshake. A refusal there shows that the command got past the first address.
+        let result = await run.result
+        guard case let .failure(error) = result, case let .pool(.greetingFailed(path, _))? = error as? CommandError
+        else {
+            Issue.record("the command did not reach the second address: \(result)")
+            await hub.stop()
+            await mini.stop()
+            return
+        }
+        #expect(path.hasSuffix(":\(mini.port)"))
+        let key = try PairingDaemon.key(of: mini.directory)
+        #expect(try TrustedHost.paired(in: client).first { $0.key == key }?.port == mini.port)
+        await hub.stop()
+        await mini.stop()
+    }
+
+    /// Tries the address that this Mac recorded for a placed host first, and the others in the
+    /// order of the host's report.
+    @Test func ordersTheAddressesOfAPlacedHost() throws {
+        let key = try #require(KeyFingerprint(String(repeating: "c", count: 64)))
+        let placed = PlacedHost(name: "mini", key: key, address: "192.0.2.10", port: 7373, otherAddresses: [
+            HostAddress(address: "192.168.64.1", port: 7373),
+            HostAddress(address: "2001:db8::10", port: 7373),
+        ])
+        let order = { (recorded: TrustedHost?) in
+            LeaseCommand.candidates(of: placed, recorded: recorded).map(\.address)
+        }
+        #expect(order(nil) == ["192.0.2.10", "192.168.64.1", "2001:db8::10"])
+        var record = TrustedHost(key: key, name: "mini", address: "2001:db8::10", port: 7373, pairedAt: Date())
+        #expect(order(record) == ["2001:db8::10", "192.0.2.10", "192.168.64.1"])
+        record.port = 7480
+        #expect(order(record) == ["192.0.2.10", "192.168.64.1", "2001:db8::10"])
+        let isSingle = LeaseCommand.candidates(of: placed, recorded: nil).allSatisfy(\.otherAddresses.isEmpty)
+        #expect(isSingle)
+    }
+
     /// Returns a report of a host with one slot and the source `base` on a port where nothing
     /// listens.
     ///

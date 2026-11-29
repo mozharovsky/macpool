@@ -19,6 +19,13 @@ public struct PeerSettings: Sendable {
     /// The TCP port, or 0 for a free port that the system picks.
     public var port: UInt16
 
+    /// The other addresses and ports to listen on, in order.
+    ///
+    /// The daemon runs one listener for each address, with the same key, limits, and
+    /// ``allowedSources``. ``address`` stays the first. An invitation names it unless the
+    /// invitation names another address, and a Mac from an older build sees only it in a report.
+    public var otherAddresses: [HostAddress]
+
     /// The wait before the daemon tries to listen again after this Mac's key, the list of paired
     /// clients, or the port failed, or after the listener stopped.
     ///
@@ -27,7 +34,7 @@ public struct PeerSettings: Sendable {
 
     /// The ranges of addresses that may connect, or an empty array for every address.
     ///
-    /// The listener closes a connection from another address before its TLS handshake starts.
+    /// Every listener closes a connection from another address before its TLS handshake starts.
     /// Such a connection takes no handshake place.
     public var allowedSources: [AddressRange]
 
@@ -44,6 +51,7 @@ public struct PeerSettings: Sendable {
     ///   - name: The host's name for clients, or `nil` for ``PairedMac/localName()``.
     ///   - address: The numeric IP address to listen on.
     ///   - port: The TCP port, or 0 for a free port.
+    ///   - otherAddresses: The other addresses and ports to listen on.
     ///   - retryInterval: The wait before another attempt to listen.
     ///   - allowedSources: The ranges of addresses that may connect, or an empty array for every
     ///     address.
@@ -52,6 +60,7 @@ public struct PeerSettings: Sendable {
         name: String? = nil,
         address: String,
         port: UInt16,
+        otherAddresses: [HostAddress] = [],
         retryInterval: Duration = .seconds(10),
         allowedSources: [AddressRange] = [],
         coordinator: String? = nil,
@@ -59,9 +68,15 @@ public struct PeerSettings: Sendable {
         self.name = name ?? PairedMac.localName()
         self.address = address
         self.port = port
+        self.otherAddresses = otherAddresses
         self.retryInterval = retryInterval
         self.allowedSources = allowedSources
         self.coordinator = coordinator
+    }
+
+    /// The addresses and ports to listen on, with ``address`` and ``port`` first.
+    public var addresses: [HostAddress] {
+        [HostAddress(address: address, port: port)] + otherAddresses
     }
 
     /// Reports whether the listener can bind to an address.
@@ -141,7 +156,8 @@ final class PeerListener: Sendable {
     ///
     /// - Parameters:
     ///   - identity: This Mac's key and certificate.
-    ///   - settings: The address and the port.
+    ///   - settings: The ranges of addresses that may connect, and the first address and port.
+    ///   - endpoint: The address and port to listen on, or `nil` for the first of `settings`.
     ///   - logger: Receives a warning when a source's connections hold `sourceHandshakeLimit`
     ///     places and the listener refuses another one.
     ///   - now: The source of the current time for the rate of that warning.
@@ -151,21 +167,27 @@ final class PeerListener: Sendable {
     ///   - handshakeLimit: The most connections that run their handshake or wait for the owner
     ///     to release their place.
     ///   - sourceHandshakeLimit: The most of those connections from one ``HandshakeSource``.
+    ///   - places: The places that this listener shares with other listeners, or `nil` for places
+    ///     of its own under the two limits. Shared places ignore the limits.
     /// - Throws: ``PoolError/unusableIdentity(path:reason:)`` when Security rejects the key, or
-    ///   ``PoolError/connection(path:reason:)`` when ``PeerSettings/address`` breaks its rules or
-    ///   the listener cannot start, for example because another process holds the port.
+    ///   ``PoolError/connection(path:reason:)`` when the address breaks the rules of
+    ///   ``PeerSettings/address`` or the listener cannot start, for example because another
+    ///   process holds the port.
     init(
         identity: MacIdentity,
         settings: PeerSettings,
+        endpoint: HostAddress? = nil,
         logger: Logger,
         now: @escaping @Sendable () -> Date = { Date() },
         admits: @escaping @Sendable (KeyFingerprint) -> Bool,
         handshakeTimeout: Duration = .seconds(5),
         handshakeLimit: Int = PeerListener.handshakeLimit,
         sourceHandshakeLimit: Int = PeerListener.sourceHandshakeLimit,
+        places shared: HandshakeCount? = nil,
     ) async throws(PoolError) {
-        let place = "\(settings.address):\(settings.port)"
-        guard let host = Self.listeningHost(for: settings.address) else {
+        let endpoint = endpoint ?? HostAddress(address: settings.address, port: settings.port)
+        let place = "\(endpoint.address):\(endpoint.port)"
+        guard let host = Self.listeningHost(for: endpoint.address) else {
             throw .connection(
                 path: place,
                 reason: "the listener needs a numeric IP address, "
@@ -173,7 +195,7 @@ final class PeerListener: Sendable {
             )
         }
         let parameters = try PeerSecurity.parameters(identity: identity, isServer: true, admits: admits)
-        let port = NWEndpoint.Port(rawValue: settings.port) ?? .any
+        let port = NWEndpoint.Port(rawValue: endpoint.port) ?? .any
         parameters.requiredLocalEndpoint = .hostPort(host: host, port: port)
         let listener: NWListener
         do {
@@ -182,7 +204,7 @@ final class PeerListener: Sendable {
             throw .connection(path: place, reason: "\(error)")
         }
         let (connections, continuation) = AsyncStream.makeStream(of: Peer.self)
-        let places = HandshakeCount(limit: handshakeLimit, sourceLimit: sourceHandshakeLimit)
+        let places = shared ?? HandshakeCount(limit: handshakeLimit, sourceLimit: sourceHandshakeLimit)
         let rate = LockedPeerLogRate(now: now)
         let allowed = settings.allowedSources
         listener.newConnectionHandler = { connection in

@@ -91,11 +91,14 @@ not the certificate's names or dates.
 ### Connections between Macs
 
 With ``PoolDaemon/Configuration/peers`` set, the daemon also listens on TCP for paired Macs. It
-binds to the one numeric address in ``PeerSettings/address``. For a host name, Network would bind
-to every interface, so the listener refuses names. Both sides present their key in a TLS 1.3
-handshake with the application protocol `macpool/1`. Each side checks only the key in the first
-certificate that the other side sends, and the system's trust evaluation never runs. Session
-resumption and session tickets are off, so every connection runs a full handshake.
+runs one listener for each numeric address in ``PeerSettings/addresses``. For a host name, Network
+would bind to every interface, so the listener refuses names. The listeners share the key, the
+list of paired clients, the allowed ranges, and the handshake limits below.
+
+Both sides present their key in a TLS 1.3 handshake with the application protocol `macpool/1`.
+Each side checks only the key in the first certificate that the other side sends, and the system's
+trust evaluation never runs. Session resumption and session tickets are off, so every connection
+runs a full handshake.
 
 The host reads `trust/clients.json` during every handshake and admits the keys of clients that are
 not blocked. While an invitation is open, it also admits keys that the list does not name, so that
@@ -106,10 +109,11 @@ its handshake before the host checks the client's key. The host therefore first 
 line. The line names the host's role and the protocol version that ALPN chose. The client sends
 requests only after that line. Both sides then exchange the same lines as on the Unix socket.
 
-The daemon loads the key when it starts listening. A key or a list that cannot be loaded, or a
-port that another process holds, leaves the local socket serving. The daemon logs the failure and
-tries again after ``PeerSettings/retryInterval``. A status reply to the local user carries a
-``ListenerSummary`` with the address, the port, and the reason of the last failure.
+The daemon loads the key when a listener starts. A key or a list that cannot be loaded, or a port
+that another process holds, leaves the local socket and the other listeners serving. The daemon
+logs the failure and tries that address again after ``PeerSettings/retryInterval``. A status reply
+to the local user carries a ``ListenerSummary`` for each address, with the address, the port, and
+the reason of the last failure. See ``PoolSummary/listener`` and ``PoolSummary/otherListeners``.
 
 Every connection holds a file descriptor. When the daemon starts, it raises the process's soft
 limit of open files to 4096, or to the hard limit or `kern.maxfilesperproc` when either is lower.
@@ -277,8 +281,10 @@ A daemon that listens for paired Macs can act as the coordinator of other hosts.
 the coordinator like a client, with a code from an invitation that sets `mayHost`. The host's
 daemon then names the coordinator in ``PeerSettings/coordinator``. While the host listens, it
 connects to the coordinator and sends ``PoolRequest/report(_:)`` every 10 seconds. The report holds
-the listener's address and port, the slots, leases, and queued requests, and the names of the
-offered sources.
+the address and port of each listener that listens, the slots, leases, and queued requests, and the
+names of the offered sources. ``PoolReply/placed(_:)`` carries every address of the report,
+because the coordinator cannot know which address a client reaches. The client tries the address
+that it recorded for the host first, then the others in the order of ``PlacedHost/candidates``.
 
 The host computes ``HostReport/available`` itself, so the coordinator keeps no rule about which
 hosts may take leases. The coordinator keeps each host's last report in memory while the host's
@@ -409,6 +415,7 @@ rewrites the file in version 2 before any lease changes. An earlier build then r
 - ``ListenerSummary``
 - ``ImageSummary``
 - ``HostReport``
+- ``HostAddress``
 - ``HostSummary``
 - ``HostGrant``
 - ``PlacedHost``

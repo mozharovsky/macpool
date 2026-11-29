@@ -175,5 +175,45 @@ struct CoordinatorTests {
         report = Self.report
         report.sources = (0 ... HostReport.maximumSources).map { "source\($0)" }
         #expect(throws: PoolError.self) { try report.validate() }
+        report = Self.report
+        report.otherAddresses = [HostAddress(address: "192.168.64.1", port: 7373)]
+        try report.validate()
+        report.otherAddresses = [HostAddress(address: "192.168.64.1", port: 0)]
+        #expect(throws: PoolError.self) { try report.validate() }
+        report.otherAddresses = [HostAddress(address: "example host", port: 7373)]
+        #expect(throws: PoolError.self) { try report.validate() }
+        report.otherAddresses = (1 ..< HostReport.maximumAddresses).map {
+            HostAddress(address: "192.0.2.\($0)", port: 7373)
+        }
+        try report.validate()
+        report.otherAddresses.append(HostAddress(address: "192.0.2.99", port: 7373))
+        #expect(throws: PoolError.self) { try report.validate() }
+    }
+
+    /// Reads a report, a placed host, and a summary from a build without other addresses, and
+    /// writes the other addresses under `other_addresses`.
+    @Test func readsMessagesWithoutOtherAddresses() throws {
+        let decoder = JSONDecoder()
+        let report = try decoder.decode(HostReport.self, from: Data("""
+        {"address":"192.0.2.10","port":7373,"slots":2,"leases":1,"queued":0,"available":1,"sources":["base"]}
+        """.utf8))
+        #expect(report == Self.report)
+        let key = String(repeating: "ab", count: 32)
+        let placed = try decoder.decode(PlacedHost.self, from: Data("""
+        {"name":"mini","key":"\(key)","address":"192.0.2.10","port":7373}
+        """.utf8))
+        #expect(placed.otherAddresses.isEmpty)
+        #expect(placed.candidates == [placed])
+        let summary = try decoder.decode(PoolSummary.self, from: Data("""
+        {"slots":2,"leases":[],"queue":[],"listener":{"address":"192.0.2.10","port":7373}}
+        """.utf8))
+        #expect(summary.otherListeners.isEmpty)
+
+        var several = Self.report
+        several.otherAddresses = [HostAddress(address: "192.168.64.1", port: 7480)]
+        let written = try JSONSerialization.jsonObject(with: JSONEncoder().encode(several)) as? [String: Any]
+        let others = try #require(written?["other_addresses"] as? [[String: Any]])
+        #expect(others.first?["address"] as? String == "192.168.64.1")
+        #expect(try decoder.decode(HostReport.self, from: JSONEncoder().encode(several)) == several)
     }
 }
