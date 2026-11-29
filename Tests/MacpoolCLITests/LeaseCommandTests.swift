@@ -460,7 +460,7 @@ private final class ReattachClock: Sendable {
 
 /// A TCP listener on the loopback interface that accepts connections and never answers, like a
 /// host that stopped responding during the TLS handshake.
-private final class SilentListener: Sendable {
+final class SilentListener: Sendable {
     /// The listener's port.
     let port: UInt16
 

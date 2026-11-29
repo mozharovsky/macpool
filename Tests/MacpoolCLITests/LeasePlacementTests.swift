@@ -102,6 +102,50 @@ struct LeasePlacementTests {
         await mini.stop()
     }
 
+    /// Ends at once when the command ends while it connects to a placed host that doesn't answer.
+    /// Control-C reaches the command the same way, as an event during the attempt.
+    @Test func endsWhileConnectingToAPlacedHost() async throws {
+        let hub = try await PairingDaemon(name: "hub")
+        let client = try hub.clientDirectory()
+        try await hub.pair(client)
+        let silent = try await SilentListener()
+        defer { silent.stop() }
+        let reporter = try hub.clientDirectory()
+        try await hub.pair(reporter, inviting: "--may-host")
+        let reports = try await hub.connect(from: reporter)
+        defer { reports.close() }
+        var report = Self.report(available: 1)
+        report.otherAddresses = [HostAddress(address: "127.0.0.1", port: silent.port)]
+        try reports.send(PoolRequest.report(report))
+        #expect(await eventually { await hub.daemon.summary().hosts.count == 1 })
+
+        let command = try #require(
+            try Macpool.parseAsRoot([
+                "lease", "--data-dir", client.root.path(percentEncoded: false), "--pool", "hub", "--from", "base",
+            ]) as? LeaseCommand,
+        )
+        let run = Task { try await command.run() }
+        guard case let .grant(grant) = try await reports.receive(PoolReply.self) else {
+            Issue.record("the coordinator sent no grant")
+            run.cancel()
+            await hub.stop()
+            return
+        }
+        try reports.send(PoolRequest.granted(ticket: grant.ticket))
+        // The attempt at the silent listener waits 10 seconds for the handshake.
+        try await Task.sleep(for: .seconds(1))
+        let cancelled = ContinuousClock.now
+        run.cancel()
+        let result = await run.result
+        #expect(ContinuousClock.now - cancelled < .seconds(3))
+        guard case let .failure(error) = result, case .interrupted? = error as? CommandError else {
+            Issue.record("the command did not end as interrupted: \(result)")
+            await hub.stop()
+            return
+        }
+        await hub.stop()
+    }
+
     /// Tries the address that this Mac recorded for a placed host first, and the others in the
     /// order of the host's report.
     @Test func ordersTheAddressesOfAPlacedHost() throws {

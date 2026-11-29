@@ -302,9 +302,7 @@ struct LeaseCommand: AsyncParsableCommand {
                 Report.line("placed host=\(placed.key.shortKey)")
                 reader.cancel()
                 channel.close()
-                channel = try await Self.connect(to: placed, by: coordinator, selecting: &selection, in: directory)
-                try pool { () throws(PoolError) in try channel.send(PoolRequest.lease(terms)) }
-                reader = Self.read(channel, into: sink)
+                reattaching = Self.connect(to: placed, by: coordinator, from: selection, in: directory, into: sink)
             case let .reply(.starting(lease)):
                 if id == nil {
                     id = lease.id
@@ -421,7 +419,13 @@ struct LeaseCommand: AsyncParsableCommand {
                     in: directory,
                     into: sink,
                 )
-            case let .fallbackFailed(error):
+            case let .joinedPlacedHost(step):
+                reattaching = nil
+                channel = step.channel
+                selection = step.selection
+                try pool { () throws(PoolError) in try channel.send(PoolRequest.lease(terms)) }
+                reader = Self.read(channel, into: sink)
+            case let .fallbackFailed(error), let .placementFailed(error):
                 failure = error
                 break loop
             case let .signal(number):
@@ -497,6 +501,41 @@ struct LeaseCommand: AsyncParsableCommand {
         return pending.status
     }
 
+    /// Connects to a placed host in a task.
+    ///
+    /// Signals reach the event stream during the attempts, and Control-C ends the command at once.
+    /// See `connect(to:by:selecting:in:)`.
+    ///
+    /// - Parameters:
+    ///   - placed: The host from the coordinator's placement.
+    ///   - coordinator: The fingerprint of the coordinator that placed the lease.
+    ///   - selection: The selection of the coordinator.
+    ///   - directory: This Mac's data directory.
+    ///   - sink: The event stream that receives the connection to the host or the error.
+    /// - Returns: The connecting task, which closes a connection that completes after the task is
+    ///   cancelled.
+    private static func connect(
+        to placed: PlacedHost,
+        by coordinator: KeyFingerprint,
+        from selection: HostSelection,
+        in directory: PoolDirectory,
+        into sink: AsyncStream<LeaseEvent>.Continuation,
+    ) -> Task<Void, Never> {
+        Task {
+            var selection = selection
+            do throws(CommandError) {
+                let channel = try await connect(to: placed, by: coordinator, selecting: &selection, in: directory)
+                guard !Task.isCancelled else {
+                    channel.close()
+                    return
+                }
+                sink.yield(.joinedPlacedHost(PlacedStep(channel: channel, selection: selection)))
+            } catch {
+                sink.yield(.placementFailed(error))
+            }
+        }
+    }
+
     /// Connects to a placed host at the first of its addresses that answers, and records the host
     /// with that address.
     ///
@@ -511,7 +550,8 @@ struct LeaseCommand: AsyncParsableCommand {
     ///   - selection: The selection that the call points at the host.
     ///   - directory: This Mac's data directory.
     /// - Returns: The connection to the host.
-    /// - Throws: The error from the last address when no address answers, or
+    /// - Throws: The error from the last address when no address answers,
+    ///   ``CommandError/interrupted`` when the task is cancelled before the next address, or
     ///   ``CommandError/pool(_:)`` when the host cannot be recorded.
     private static func connect(
         to placed: PlacedHost,
@@ -523,6 +563,10 @@ struct LeaseCommand: AsyncParsableCommand {
             .first { $0.key == placed.key }
         let candidates = Self.candidates(of: placed, recorded: recorded)
         for (index, candidate) in candidates.enumerated() {
+            // A command that ended must not record the host at another address.
+            guard !Task.isCancelled else {
+                throw .interrupted
+            }
             let host = try pool { () throws(PoolError) in
                 try TrustedHost.introduce(candidate, by: coordinator, in: directory)
             }
@@ -886,6 +930,10 @@ private enum LeaseEvent: Sendable {
     case reattachFailed(CommandError)
     /// No host of a fallback took the request.
     case fallbackFailed(CommandError)
+    /// The command connected to the host that a coordinator placed the request on.
+    case joinedPlacedHost(PlacedStep)
+    /// No address of the placed host answered, or the command could not record the host.
+    case placementFailed(CommandError)
     /// A termination signal arrived.
     case signal(Int32)
     /// The command after `--` exited with a status.
@@ -906,6 +954,15 @@ private struct FallbackStep: Sendable {
 
     /// The hosts that the command has not tried yet.
     let fallback: LeaseFallback
+}
+
+/// The placed host that the command connected to.
+private struct PlacedStep: Sendable {
+    /// The connection to the host, which has not received the request yet.
+    let channel: MessageChannel
+
+    /// The selection of the host.
+    let selection: HostSelection
 }
 
 /// A release that the command sent on the connection that holds the lease.
