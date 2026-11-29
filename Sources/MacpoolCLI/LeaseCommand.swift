@@ -367,6 +367,7 @@ struct LeaseCommand: AsyncParsableCommand {
                     guard let deadline = Self.queueDeadline(after: queueDeadline, now: Date(), timeout: timeout) else {
                         reattaching = try Self.fallBack(
                             afterWaitingFor: selection,
+                            continuing: fallback,
                             failing: .pool(.connectionClosed),
                             in: directory,
                             into: sink,
@@ -413,7 +414,13 @@ struct LeaseCommand: AsyncParsableCommand {
                     failure = error
                     break loop
                 }
-                reattaching = try Self.fallBack(afterWaitingFor: selection, failing: error, in: directory, into: sink)
+                reattaching = try Self.fallBack(
+                    afterWaitingFor: selection,
+                    continuing: fallback,
+                    failing: error,
+                    in: directory,
+                    into: sink,
+                )
             case let .fallbackFailed(error):
                 failure = error
                 break loop
@@ -661,27 +668,36 @@ struct LeaseCommand: AsyncParsableCommand {
         }
     }
 
-    /// Starts a fallback after the host of a waiting request stayed away for the whole reconnect
-    /// time.
+    /// Starts or continues a fallback after the host of a waiting request stayed away for the whole
+    /// reconnect time.
     ///
     /// The call prints a warning with the error and then connects as `fallBack(from:to:in:into:)`
-    /// does.
+    /// does. If the request already reached its host through a fallback, the call continues with
+    /// the hosts that the fallback has not tried. A host that the command left therefore gets no
+    /// second turn.
     ///
     /// - Parameters:
     ///   - selection: The host that queued the request.
-    ///   - error: The error of the last reconnect. The command fails with it when no host takes the
-    ///     request.
+    ///   - active: The fallback that brought the request to its host, or `nil` when the request
+    ///     waits at the host in `--pool`.
+    ///   - error: The error of the last reconnect. Without `active`, the command fails with it when
+    ///     no host takes the request.
     ///   - directory: This Mac's data directory.
     ///   - sink: The event stream that receives the connection to the next host or the error.
     /// - Returns: The connecting task.
     /// - Throws: ``CommandError/pool(_:)`` when the paired hosts cannot be read.
     private static func fallBack(
         afterWaitingFor selection: HostSelection,
+        continuing active: LeaseFallback?,
         failing error: CommandError,
         in directory: PoolDirectory,
         into sink: AsyncStream<LeaseEvent>.Continuation,
     ) throws(CommandError) -> Task<Void, Never> {
-        let fallback = try LeaseFallback(afterWaiting: error, leaving: selection, in: directory)
+        let fallback = if let active {
+            active
+        } else {
+            try LeaseFallback(afterWaiting: error, leaving: selection, in: directory)
+        }
         Report.warning("The host \(selection.host ?? "") stopped answering while the request waited: \(error)")
         return fallBack(from: selection, to: fallback, in: directory, into: sink)
     }

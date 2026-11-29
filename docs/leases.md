@@ -270,9 +270,10 @@ noticed the break or started.
 
 If `lease` can't reach the coordinator, it tries the hosts that this Mac paired with itself, in the
 order of `pool list`. It does the same when the coordinator stays away for the 10 minutes while
-the request waits. It skips the hosts that a coordinator placed a lease on, because they serve
-only leases that their coordinator placed. When a host refuses the request, for example because it
-doesn't offer the source, `lease` tries the next one.
+the request waits. If a host that took the request this way stays away too, `lease` moves on to
+the hosts that it hasn't tried. It skips the hosts that a coordinator placed a lease on, because
+they serve only leases that their coordinator placed. When a host refuses the request, for example
+because it doesn't offer the source, `lease` tries the next one.
 
 ```text
 Warning: The host hub cannot be reached: the connection on 192.0.2.10:7373 failed: ...

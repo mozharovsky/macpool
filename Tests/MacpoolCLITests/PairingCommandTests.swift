@@ -262,8 +262,11 @@ final class PairingDaemon {
     /// The name that the daemon gives Macs that pair with it.
     let name: String
 
-    /// The daemon.
-    let daemon: PoolDaemon
+    /// The daemon. ``restart()`` replaces it.
+    private(set) var daemon: PoolDaemon
+
+    /// The daemon's clock that stops while this Mac sleeps.
+    private let awakeTime: @Sendable () -> SuspendingClock.Instant
 
     /// The port of the listener, or 0 without one.
     let port: UInt16
@@ -284,31 +287,71 @@ final class PairingDaemon {
         awakeTime: @escaping @Sendable () -> SuspendingClock.Instant = { SuspendingClock().now },
     ) async throws {
         self.name = name
+        self.awakeTime = awakeTime
         parent = FileManager.default.temporaryDirectory
             .appending(path: "mp-" + UUID().uuidString.prefix(8).lowercased(), directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false)
         directory = PoolDirectory(root: parent.appending(path: "pool", directoryHint: .isDirectory))
-        let peers = PeerSettings(name: name, address: "127.0.0.1", port: 0, retryInterval: .milliseconds(100))
-        daemon = try PoolDaemon(configuration: PoolDaemon.Configuration(
-            directory: directory,
-            launcher: ProcessSupervisorLauncher(executable: URL(filePath: "/usr/bin/false")),
-            peers: listening ? peers : nil,
-            awakeTime: awakeTime,
-            tickInterval: nil,
-            logger: Logger(label: "macpool.test") { _ in SwiftLogNoOpLogHandler() },
-        ))
+        daemon = try Self.daemon(named: name, in: directory, listeningOn: listening ? 0 : nil, awakeTime: awakeTime)
         try await daemon.start()
         guard listening else {
             port = 0
             return
         }
+        port = try await Self.peerPort(of: daemon)
+    }
+
+    /// Stops the daemon if it runs and starts a new one on the same data directory and port.
+    ///
+    /// - Throws: An error when the new daemon does not start or does not listen within 10 seconds.
+    func restart() async throws {
+        await daemon.shutdown()
+        daemon = try Self.daemon(named: name, in: directory, listeningOn: port, awakeTime: awakeTime)
+        try await daemon.start()
+        _ = try await Self.peerPort(of: daemon)
+    }
+
+    /// Creates a daemon that launches no supervisors.
+    ///
+    /// - Parameters:
+    ///   - name: The name that the daemon gives Macs that pair with it.
+    ///   - directory: The data directory.
+    ///   - port: The port on 127.0.0.1, 0 for a free one, or `nil` for no listener.
+    ///   - awakeTime: The daemon's clock that stops while this Mac sleeps.
+    /// - Returns: The daemon, not started yet.
+    /// - Throws: An error when the configuration is not valid.
+    private static func daemon(
+        named name: String,
+        in directory: PoolDirectory,
+        listeningOn port: UInt16?,
+        awakeTime: @escaping @Sendable () -> SuspendingClock.Instant,
+    ) throws -> PoolDaemon {
+        let peers = port.map {
+            PeerSettings(name: name, address: "127.0.0.1", port: $0, retryInterval: .milliseconds(100))
+        }
+        return try PoolDaemon(configuration: PoolDaemon.Configuration(
+            directory: directory,
+            launcher: ProcessSupervisorLauncher(executable: URL(filePath: "/usr/bin/false")),
+            peers: peers,
+            awakeTime: awakeTime,
+            tickInterval: nil,
+            logger: Logger(label: "macpool.test") { _ in SwiftLogNoOpLogHandler() },
+        ))
+    }
+
+    /// Waits until a daemon listens for paired Macs.
+    ///
+    /// - Parameter daemon: The started daemon.
+    /// - Returns: The port of its listener.
+    /// - Throws: An error when the daemon does not listen within 10 seconds.
+    private static func peerPort(of daemon: PoolDaemon) async throws -> UInt16 {
         let deadline = ContinuousClock.now + .seconds(10)
         var port = await daemon.peerPort
         while port == nil, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(20))
             port = await daemon.peerPort
         }
-        self.port = try #require(port)
+        return try #require(port)
     }
 
     /// Removes the data directories.

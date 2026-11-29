@@ -11,7 +11,9 @@ import MacpoolPool
 /// it left.
 ///
 /// The command also starts a fallback when the host that queued its request stays away for the
-/// whole reconnect time. See ``LeaseCommand/queueReconnectTimeout``.
+/// whole reconnect time. See ``LeaseCommand/queueReconnectTimeout``. If a fallback brought the
+/// request to that host, the command continues with the candidates that the fallback has not
+/// tried.
 struct LeaseFallback {
     /// The error from the host that the command left.
     let unreachable: CommandError
