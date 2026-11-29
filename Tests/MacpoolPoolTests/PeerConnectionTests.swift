@@ -469,10 +469,13 @@ struct PeerConnectionTests {
                 logger: testLogger(),
                 admits: { _ in false },
             )
-            #expect(boundAddresses(port: listener.port) == [address])
+            // Listeners allow reuse, so a listener of another test may hold the same port at
+            // another address.
+            let bound = boundAddresses(port: listener.port)
+            #expect(bound.contains(address) && !bound.contains("0.0.0.0") && !bound.contains("::"))
             listener.close()
             // The next listener may get the same port, so this socket must be gone first.
-            #expect(await eventually { boundAddresses(port: listener.port).isEmpty })
+            #expect(await eventually { !boundAddresses(port: listener.port).contains(address) })
         }
         // If the listener skipped the parser, `127.1` would still bind only to the loopback address.
         await #expect(throws: PoolError.connection(
@@ -506,7 +509,9 @@ struct PeerConnectionTests {
         #expect(summary.listener == ListenerSummary(address: "127.0.0.1", port: port, problem: nil))
         let other = try #require(summary.otherListeners.first)
         #expect(other.address == "::1")
-        #expect(boundAddresses(port: other.port) == ["::1"])
+        // Listeners allow reuse, so the listener at 127.0.0.1 may receive the same free port.
+        let bound = boundAddresses(port: other.port)
+        #expect(bound.contains("::1") && !bound.contains("::"))
         #expect(summary.otherListeners.last?.address == "192.0.2.1")
         let report = try #require(await daemon.hostReport())
         #expect(report.addresses == [
@@ -560,7 +565,8 @@ struct PeerConnectionTests {
             admits: { _ in false },
         )
         defer { second.close() }
-        #expect(Set(boundAddresses(port: first.port)) == ["127.0.0.1", "::1"])
+        // A listener of another test may hold the same port at a third address.
+        #expect(Set(boundAddresses(port: first.port)).isSuperset(of: ["127.0.0.1", "::1"]))
         await #expect(throws: PoolError.self) {
             _ = try await PeerListener(identity: host, settings: settings, logger: testLogger(), admits: { _ in false })
         }
