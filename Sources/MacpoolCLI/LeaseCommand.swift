@@ -544,6 +544,9 @@ struct LeaseCommand: AsyncParsableCommand {
     /// the next one. Macs that run VMs usually share the NAT gateway address, so another Mac's
     /// daemon may listen at an address of the placed host.
     ///
+    /// The call saves an address only when the host presented its key there, even if the host then
+    /// refused this Mac. If no address answers that way, the record of the host stays as it was.
+    ///
     /// - Parameters:
     ///   - placed: The host from the coordinator's placement.
     ///   - coordinator: The fingerprint of the coordinator that placed the lease.
@@ -552,7 +555,8 @@ struct LeaseCommand: AsyncParsableCommand {
     /// - Returns: The connection to the host.
     /// - Throws: The error from the last address when no address answers,
     ///   ``CommandError/interrupted`` when the task is cancelled before the next address, or
-    ///   ``CommandError/pool(_:)`` when the host cannot be recorded.
+    ///   ``CommandError/pool(_:)`` when the placement names an invalid host or the host cannot be
+    ///   recorded.
     private static func connect(
         to placed: PlacedHost,
         by coordinator: KeyFingerprint,
@@ -568,14 +572,32 @@ struct LeaseCommand: AsyncParsableCommand {
                 throw .interrupted
             }
             let host = try pool { () throws(PoolError) in
-                try TrustedHost.introduce(candidate, by: coordinator, in: directory)
+                try TrustedHost(placed: candidate, introducedBy: coordinator)
+            }
+            let attempt: Result<MessageChannel, CommandError>
+            do throws(CommandError) {
+                attempt = try await .success(HostSelection.connect(to: host, in: directory))
+            } catch where Self.isElsewhere(error) {
+                guard index < candidates.count - 1 else {
+                    throw error
+                }
+                Report.warning("The host \(host.key.shortKey) cannot be reached at \(candidate.address): \(error)")
+                continue
+            } catch {
+                attempt = .failure(error)
+            }
+            do throws(CommandError) {
+                _ = try pool { () throws(PoolError) in
+                    try TrustedHost.introduce(candidate, by: coordinator, in: directory)
+                }
+            } catch {
+                if case let .success(channel) = attempt {
+                    channel.close()
+                }
+                throw error
             }
             selection.host = host.key.shortKey
-            do throws(CommandError) {
-                return try await selection.connect(in: directory)
-            } catch where index < candidates.count - 1 && Self.isElsewhere(error) {
-                Report.warning("The host \(host.key.shortKey) cannot be reached at \(candidate.address): \(error)")
-            }
+            return try attempt.get()
         }
         // The loop returns or throws at the last address, and a placement names one address at least.
         throw .pool(.connectionClosed)

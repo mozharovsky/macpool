@@ -108,6 +108,23 @@ struct HostSelection: ParsableArguments {
         }
     }
 
+    /// Connects to a paired host's record for requests.
+    ///
+    /// - Parameters:
+    ///   - host: The record, which the list of paired hosts may not hold yet.
+    ///   - directory: This Mac's data directory.
+    /// - Returns: A connection that is ready for requests.
+    /// - Throws: ``CommandError/pool(_:)`` when the connection fails. A paired host's error passes
+    ///   through ``escapingPeerText(_:)``.
+    static func connect(to host: TrustedHost, in directory: PoolDirectory) async throws(CommandError)
+        -> MessageChannel {
+        do {
+            return try await PoolClient.connect(to: host, directory: directory)
+        } catch {
+            throw .pool(escapingPeerText(error))
+        }
+    }
+
     /// Sends one request to the selected daemon and returns its first reply.
     ///
     /// - Parameters:
