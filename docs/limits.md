@@ -39,7 +39,8 @@ with an iOS simulator runtime doesn't fit on a 64 GB disk.
 - `logs/daemon.log` grows without rotation.
 - A coordinator keeps the hosts' reports in memory, and the hosts report again after it starts.
   It stores its queue. A request keeps its place only if `lease` returns within 60 seconds after
-  the coordinator starts again, and `lease` stops trying 10 minutes after the first break.
+  the coordinator starts again. 10 minutes after the first break, `lease` gives up its place and
+  tries the hosts that this Mac paired with itself.
 - One Mac may have at most 8 requests in a coordinator's queue. A host's report counts for
   placement for 30 seconds.
 - Paired Macs must run the same macpool build. Builds share protocol version 1 but may differ in

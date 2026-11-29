@@ -43,6 +43,8 @@ import System
 /// `reconnecting`, connects again until 10 minutes after the first break, and sends the same
 /// request. A coordinator stores its queue and gives the request back its place. Another host
 /// queues the request again, or attaches the command to the lease that the request already got.
+/// If the host stays away for the 10 minutes, the command tries the hosts that this Mac paired
+/// with directly, as when it cannot reach the host in `--pool`.
 ///
 /// When the connection to a paired host breaks, the command connects again and attaches to the
 /// lease. The host keeps the lease for 60 seconds of its awake time after it notices the break.
@@ -115,6 +117,12 @@ struct LeaseCommand: AsyncParsableCommand {
     /// The options that share a host directory with the guest.
     @OptionGroup var sharing: ShareOptions
 
+    /// How long the command reconnects to the host of a waiting request, in seconds.
+    ///
+    /// Tests shorten the time. See ``queueReconnectTimeout``.
+    @Option(name: .customLong("queue-reconnect-seconds"), help: ArgumentHelp(visibility: .private))
+    var queueReconnectSeconds = Int(LeaseCommand.queueReconnectTimeout / .seconds(1))
+
     /// The longest wait for each boot, in seconds.
     @Option(
         name: .customLong("boot-timeout"),
@@ -144,6 +152,9 @@ struct LeaseCommand: AsyncParsableCommand {
     func validate() throws {
         guard !(detach && !command.isEmpty) else {
             throw ValidationError("--detach cannot run a command.")
+        }
+        guard queueReconnectSeconds > 0 else {
+            throw ValidationError("--queue-reconnect-seconds takes a positive number.")
         }
         guard selection.host == nil || sharing.share == nil else {
             throw ValidationError("--share cannot share a directory of this Mac with a lease on another Mac.")
@@ -356,9 +367,15 @@ struct LeaseCommand: AsyncParsableCommand {
                         break loop
                     }
                     channel.close()
-                    guard let deadline = Self.queueDeadline(after: queueDeadline, now: Date()) else {
-                        failure = .pool(.connectionClosed)
-                        break loop
+                    let timeout = Duration.seconds(queueReconnectSeconds)
+                    guard let deadline = Self.queueDeadline(after: queueDeadline, now: Date(), timeout: timeout) else {
+                        reattaching = try Self.fallBack(
+                            afterWaitingFor: selection,
+                            failing: .pool(.connectionClosed),
+                            in: directory,
+                            into: sink,
+                        )
+                        continue
                     }
                     queueDeadline = deadline
                     reattaching = Self.reattach(
@@ -388,10 +405,20 @@ struct LeaseCommand: AsyncParsableCommand {
                 channel = step.channel
                 selection = step.selection
                 fallback = step.fallback
+                // The new host gets the whole reconnect time if its connection breaks.
+                queueDeadline = nil
                 coordinator = try Self.key(of: selection, in: directory)
                 try pool { () throws(PoolError) in try channel.send(PoolRequest.lease(terms)) }
                 reader = Self.read(channel, into: sink)
             case let .reattachFailed(error):
+                // Only a waiting request reconnects without a lease. Its reconnects end with a
+                // transient error only once they ran out of time.
+                guard id == nil, ReattachSchedule.isTransient(error) else {
+                    failure = error
+                    break loop
+                }
+                reattaching = try Self.fallBack(afterWaitingFor: selection, failing: error, in: directory, into: sink)
+            case let .fallbackFailed(error):
                 failure = error
                 break loop
             case let .signal(number):
@@ -564,9 +591,34 @@ struct LeaseCommand: AsyncParsableCommand {
                 }
                 sink.yield(.fellBack(FallbackStep(channel: channel, selection: selection, fallback: fallback)))
             } catch {
-                sink.yield(.reattachFailed(error))
+                sink.yield(.fallbackFailed(error))
             }
         }
+    }
+
+    /// Starts a fallback after the host of a waiting request stayed away for the whole reconnect
+    /// time.
+    ///
+    /// The call prints a warning with the error and then connects as `fallBack(from:to:in:into:)`
+    /// does.
+    ///
+    /// - Parameters:
+    ///   - selection: The host that queued the request.
+    ///   - error: The error of the last reconnect. The command fails with it when no host takes the
+    ///     request.
+    ///   - directory: This Mac's data directory.
+    ///   - sink: The event stream that receives the connection to the next host or the error.
+    /// - Returns: The connecting task.
+    /// - Throws: ``CommandError/pool(_:)`` when the paired hosts cannot be read.
+    private static func fallBack(
+        afterWaitingFor selection: HostSelection,
+        failing error: CommandError,
+        in directory: PoolDirectory,
+        into sink: AsyncStream<LeaseEvent>.Continuation,
+    ) throws(CommandError) -> Task<Void, Never> {
+        let fallback = try LeaseFallback(afterWaiting: error, leaving: selection, in: directory)
+        Report.warning("The host \(selection.host ?? "") stopped answering while the request waited: \(error)")
+        return fallBack(from: selection, to: fallback, in: directory, into: sink)
     }
 
     /// Reconnects to a daemon that went away and sends the request that attaches to the lease or
@@ -623,11 +675,12 @@ struct LeaseCommand: AsyncParsableCommand {
     /// - Parameters:
     ///   - retained: The deadline that the first break set, or `nil` before the first break.
     ///   - now: The current time.
-    /// - Returns: ``queueReconnectTimeout`` after `now` for the first break, and `retained` until
-    ///   it passes. After that the result is `nil`, and no reconnect starts.
-    static func queueDeadline(after retained: Date?, now: Date) -> Date? {
+    ///   - timeout: How long the reconnects last after the first break.
+    /// - Returns: `timeout` after `now` for the first break, and `retained` until it passes. After
+    ///   that the result is `nil`, and no reconnect starts.
+    static func queueDeadline(after retained: Date?, now: Date, timeout: Duration) -> Date? {
         guard let retained else {
-            return now.addingTimeInterval(queueReconnectTimeout / .seconds(1))
+            return now.addingTimeInterval(timeout / .seconds(1))
         }
         return now < retained ? retained : nil
     }
@@ -748,8 +801,10 @@ private enum LeaseEvent: Sendable {
     case reattached(MessageChannel)
     /// The command connected to the next host of a fallback.
     case fellBack(FallbackStep)
-    /// No daemon answered within the reconnect timeout, or no host of a fallback answered.
+    /// No daemon answered within the reconnect timeout.
     case reattachFailed(CommandError)
+    /// No host of a fallback took the request.
+    case fallbackFailed(CommandError)
     /// A termination signal arrived.
     case signal(Int32)
     /// The command after `--` exited with a status.

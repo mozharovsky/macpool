@@ -249,7 +249,8 @@ request. The request keeps its place when `lease` returns within 60 seconds afte
 noticed the break or started.
 
 If `lease` can't reach the coordinator, it tries the hosts that this Mac paired with itself, in the
-order of `pool list`. It skips the hosts that a coordinator placed a lease on, because they serve
+order of `pool list`. It does the same when the coordinator stays away for the 10 minutes while
+the request waits. It skips the hosts that a coordinator placed a lease on, because they serve
 only leases that their coordinator placed. When a host refuses the request, for example because it
 doesn't offer the source, `lease` tries the next one.
 

@@ -31,6 +31,26 @@ struct LeaseFallbackTests {
         #expect(fallback.unreachable == Self.unreachable)
     }
 
+    /// Starts after the reconnects of a waiting request with any error, and skips the host that
+    /// queued the request.
+    @Test func startsAfterTheReconnectsOfAWaitingRequest() throws {
+        let parent = try Self.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let directory = PoolDirectory(root: parent.appending(path: "pool", directoryHint: .isDirectory))
+        var list = TrustList<TrustedHost>()
+        try list.insert(Self.host(Self.key("a"), "hub"))
+        try list.insert(Self.host(Self.key("b"), "west"))
+        try list.save(to: directory)
+
+        let closed = CommandError.pool(.connectionClosed)
+        let fallback = try LeaseFallback(afterWaiting: closed, leaving: Self.selection("hub"), in: directory)
+        #expect(fallback.remaining.map(\.name) == ["west"])
+        #expect(fallback.unreachable == closed)
+        #expect(throws: closed) {
+            _ = try LeaseFallback(after: closed, leaving: Self.selection("hub"), in: directory)
+        }
+    }
+
     /// Rethrows an error when the host answered, and when the lease goes to the daemon on this Mac.
     @Test func rethrowsOtherFailures() throws {
         let parent = try Self.temporaryDirectory()

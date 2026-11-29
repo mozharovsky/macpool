@@ -32,10 +32,13 @@ struct LeaseCommandTests {
     /// reconnect after it passes.
     @Test func keepsTheQueueDeadlineOfTheFirstBreak() {
         let start = Date(timeIntervalSince1970: 1_700_000_000)
-        let deadline = LeaseCommand.queueDeadline(after: nil, now: start)
+        let timeout = LeaseCommand.queueReconnectTimeout
+        let deadline = LeaseCommand.queueDeadline(after: nil, now: start, timeout: timeout)
         #expect(deadline == start.addingTimeInterval(600))
-        #expect(LeaseCommand.queueDeadline(after: deadline, now: start.addingTimeInterval(599)) == deadline)
-        #expect(LeaseCommand.queueDeadline(after: deadline, now: start.addingTimeInterval(600)) == nil)
+        let before = LeaseCommand.queueDeadline(after: deadline, now: start.addingTimeInterval(599), timeout: timeout)
+        #expect(before == deadline)
+        let after = LeaseCommand.queueDeadline(after: deadline, now: start.addingTimeInterval(600), timeout: timeout)
+        #expect(after == nil)
     }
 
     /// Tries for a minute when the daemon runs on this Mac or the paired host reported no expiry,

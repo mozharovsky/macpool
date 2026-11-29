@@ -56,6 +56,44 @@ struct LeaseQueueTests {
         await hub.stop()
     }
 
+    /// Sends the waiting request to a host that this Mac paired with once the coordinator stays
+    /// away for the whole reconnect time.
+    @Test func fallsBackAfterTheReconnectTime() async throws {
+        let hub = try await PairingDaemon(name: "hub")
+        let client = try hub.clientDirectory()
+        try await hub.pair(client)
+        let hubReporter = try hub.clientDirectory()
+        try await hub.pair(hubReporter, inviting: "--may-host")
+        let hubReports = try await hub.connect(from: hubReporter)
+        defer { hubReports.close() }
+        try hubReports.send(PoolRequest.report(Self.report(available: 0)))
+        #expect(await eventually { await hub.daemon.summary().hosts.count == 1 })
+        // A host without a free slot reports to the second daemon, so it queues the request too.
+        let east = try await PairingDaemon(name: "east")
+        try await east.pair(client)
+        let eastReporter = try east.clientDirectory()
+        try await east.pair(eastReporter, inviting: "--may-host")
+        let eastReports = try await east.connect(from: eastReporter)
+        defer { eastReports.close() }
+        try eastReports.send(PoolRequest.report(Self.report(available: 0)))
+        #expect(await eventually { await east.daemon.summary().hosts.count == 1 })
+
+        let command = try #require(
+            try Macpool.parseAsRoot([
+                "lease", "--data-dir", client.root.path(percentEncoded: false), "--pool", "hub", "--from", "base",
+                "--queue-reconnect-seconds", "2",
+            ]) as? LeaseCommand,
+        )
+        let run = Task { try await command.run() }
+        #expect(await eventually { await hub.daemon.summary().queue.count == 1 })
+        await hub.stop()
+
+        #expect(await eventually { await east.daemon.summary().queue.map(\.source) == ["base"] })
+        run.cancel()
+        _ = await run.result
+        await east.stop()
+    }
+
     /// Returns a report of a host with one slot and the source `base`.
     ///
     /// - Parameter available: The free slots.
